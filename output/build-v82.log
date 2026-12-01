@@ -1,0 +1,543 @@
+[build-dev] baking commit 021b534f, build tag V.01-82 into the image…
+ Image docker-pdm:V.01-82 Pulling 
+ Image docker-pdm:V.01-82 Error pull access denied for docker-pdm, repository does not exist or may require 'docker login'
+ Image docker-pdm:V.01-82 Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 633B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile.dev
+#2 transferring dockerfile: 4.76kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/rust:1.99-slim
+#3 DONE 0.0s
+
+#4 [internal] load metadata for docker.io/library/debian:trixie-slim
+#4 DONE 0.3s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 290B done
+#5 DONE 0.0s
+
+#6 [web-editors 1/4] FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+#6 resolve docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 0.0s done
+#6 DONE 0.0s
+
+#7 [builder 1/7] FROM docker.io/library/rust:1.99-slim@sha256:b8e062b1c3a80183df83d9ba187cadd2b5ab84bc78d453dbfeb2fccd5f982247
+#7 resolve docker.io/library/rust:1.99-slim@sha256:b8e062b1c3a80183df83d9ba187cadd2b5ab84bc78d453dbfeb2fccd5f982247 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 79.74MB 1.3s done
+#8 DONE 1.3s
+
+#9 [stage-2  2/11] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl mesa-vulkan-drivers libvulkan1     && rm -rf /var/lib/apt/lists/*
+#9 CACHED
+
+#10 [web-editors 2/4] RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip     && rm -rf /var/lib/apt/lists/*
+#10 CACHED
+
+#11 [builder 2/7] WORKDIR /src
+#11 CACHED
+
+#12 [builder 3/7] COPY solidCraft-WPDM/ /cad/
+#12 CACHED
+
+#13 [stage-2  3/11] COPY solidcraft-pdm/docker/install-dutchman.sh /install-dutchman.sh
+#13 DONE 0.1s
+
+#14 [builder 4/7] COPY solidcraft-pdm/ /src/
+#14 ...
+
+#15 [web-editors 3/4] COPY solidcraft-pdm/docker/install-web-editors.sh /install-web-editors.sh
+#15 DONE 0.1s
+
+#14 [builder 4/7] COPY solidcraft-pdm/ /src/
+#14 DONE 0.3s
+
+#16 [web-editors 4/4] RUN sh /install-web-editors.sh /portal
+#16 0.500   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+#16 0.500                                  Dload  Upload   Total   Spent    Left  Speed
+#16 0.500   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#16 0.907 100 16.2M  100 16.2M    0     0  39.9M      0 --:--:-- --:--:-- --:--:-- 39.9M
+#16 1.888   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+#16 1.888                                  Dload  Upload   Total   Spent    Left  Speed
+#16 1.888   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#16 2.258 100  9.8M  100  9.8M    0     0  26.4M      0 --:--:-- --:--:-- --:--:-- 26.4M
+#16 2.884   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+#16 2.884                                  Dload  Upload   Total   Spent    Left  Speed
+#16 2.885   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#16 ...
+
+#17 [builder 5/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/cad/.target-tmp     cd /cad     && CARGO_TARGET_DIR=/cad/.target-tmp cargo build --release -p solidcraft-cli     && cp .target-tmp/release/solvecraft-cli /dist-solvecraft-cli     && (cp .target-tmp/release/solidcraft-cli /dist-solidcraft-cli 2>/dev/null || cp /dist-solvecraft-cli /dist-solidcraft-cli)
+#17 1.298     Finished `release` profile [optimized + debuginfo] target(s) in 0.80s
+#17 DONE 2.8s
+
+#16 [web-editors 4/4] RUN sh /install-web-editors.sh /portal
+#16 2.885   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#16 3.536 100 51.9M  100 51.9M    0     0  79.8M      0 --:--:-- --:--:-- --:--:-- 79.8M
+#16 DONE 7.0s
+
+#18 [stage-2  4/11] RUN sh /install-dutchman.sh || { echo "WARNING: dutchman not installed at build time; the server pulls it on demand"; rm -f /usr/local/bin/dutchman; }
+#18 0.952   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+#18 0.952                                  Dload  Upload   Total   Spent    Left  Speed
+#18 0.952   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#18 1.554  37  310M   37  116M    0     0   193M      0  0:00:01 --:--:--  0:00:01  193M100  310M  100  310M    0     0   217M      0  0:00:01  0:00:01 --:--:--  235M
+#18 2.420   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+#18 2.420                                  Dload  Upload   Total   Spent    Left  Speed
+#18 2.421   0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+#18 2.610 100   114  100   114    0     0    601      0 --:--:-- --:--:-- --:--:--   601
+#18 ...
+
+#19 [builder 6/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/src/target     cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli
+#19 1.167    Compiling pdm-db v0.1.0 (/src/crates/pdm-db)
+#19 1.167    Compiling pdm-update v0.1.0 (/src/crates/pdm-update)
+#19 1.168    Compiling pdm-api v0.1.0 (/src/crates/pdm-api)
+#19 5.548    Compiling pdm-worker v0.1.0 (/src/crates/pdm-worker)
+#19 5.548    Compiling pdm-erp v0.1.0 (/src/crates/pdm-erp)
+#19 9.337    Compiling pdm-cli v0.1.0 (/src/apps/pdm-cli)
+#19 ...
+
+#18 [stage-2  4/11] RUN sh /install-dutchman.sh || { echo "WARNING: dutchman not installed at build time; the server pulls it on demand"; rm -f /usr/local/bin/dutchman; }
+#18 17.32 install-dutchman: v0.4.0 installed at /usr/local/bin/dutchman
+#18 DONE 17.8s
+
+#19 [builder 6/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/src/target     cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli
+#19 38.95    Compiling pdm-mcp v0.1.0 (/src/crates/pdm-mcp)
+#19 56.04    Compiling pdm-server v0.1.0 (/src/apps/pdm-server)
+#19 117.5     Finished `release` profile [optimized] target(s) in 1m 56s
+#19 DONE 117.7s
+
+#20 [builder 7/7] RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates     && rm -rf /var/lib/apt/lists/*     && git clone https://github.com/JeroenGar/sparrow /sparrow     && cd /sparrow && git checkout --quiet "b8ef03312b7a195895f6c5332c6674dd78420ede"     && cargo build --release -p sparrow-cli --bin sparrow --features only_final_svg     && cp /sparrow/target/release/sparrow /dist-sparrow
+#20 0.480 Get:1 http://deb.debian.org/debian trixie InRelease [140 kB]
+#20 0.522 Get:2 http://deb.debian.org/debian trixie-updates InRelease [47.3 kB]
+#20 0.522 Get:3 http://deb.debian.org/debian-security trixie-security InRelease [43.4 kB]
+#20 0.592 Get:4 http://deb.debian.org/debian trixie/main arm64 Packages [9615 kB]
+#20 0.724 Get:5 http://deb.debian.org/debian trixie-updates/main arm64 Packages [1108 B]
+#20 0.731 Get:6 http://deb.debian.org/debian-security trixie-security/main arm64 Packages [312 kB]
+#20 2.562 Fetched 10.2 MB in 2s (4800 kB/s)
+#20 2.562 Reading package lists...
+#20 3.818 Reading package lists...
+#20 4.982 Building dependency tree...
+#20 5.273 Reading state information...
+#20 5.666 ca-certificates is already the newest version (20250419+deb13u1).
+#20 5.666 The following additional packages will be installed:
+#20 5.666   git-man libbrotli1 libcom-err2 libcurl3t64-gnutls liberror-perl libexpat1
+#20 5.666   libffi8 libgdbm-compat4t64 libgdbm6t64 libgnutls30t64 libgssapi-krb5-2
+#20 5.666   libk5crypto3 libkeyutils1 libkrb5-3 libkrb5support0 libldap2 libnghttp2-14
+#20 5.666   libnghttp3-9 libngtcp2-16 libngtcp2-crypto-gnutls8 libp11-kit0 libperl5.40
+#20 5.667   libpsl5t64 librtmp1 libsasl2-2 libsasl2-modules-db libssh2-1t64 libtasn1-6
+#20 5.667   perl perl-modules-5.40
+#20 5.668 Suggested packages:
+#20 5.668   gettext-base git-doc git-email git-gui gitk gitweb git-cvs git-mediawiki
+#20 5.668   git-svn gdbm-l10n gnutls-bin krb5-doc krb5-user sensible-utils perl-doc
+#20 5.668   libterm-readline-gnu-perl | libterm-readline-perl-perl make
+#20 5.668   libtap-harness-archive-perl
+#20 5.668 Recommended packages:
+#20 5.668   patch less ssh-client krb5-locales libldap-common publicsuffix
+#20 5.668   libsasl2-modules netbase
+#20 6.011 The following NEW packages will be installed:
+#20 6.011   git git-man libbrotli1 libcom-err2 libcurl3t64-gnutls liberror-perl
+#20 6.011   libexpat1 libffi8 libgdbm-compat4t64 libgdbm6t64 libgnutls30t64
+#20 6.011   libgssapi-krb5-2 libk5crypto3 libkeyutils1 libkrb5-3 libkrb5support0
+#20 6.011   libldap2 libnghttp2-14 libnghttp3-9 libngtcp2-16 libngtcp2-crypto-gnutls8
+#20 6.012   libp11-kit0 libperl5.40 libpsl5t64 librtmp1 libsasl2-2 libsasl2-modules-db
+#20 6.013   libssh2-1t64 libtasn1-6 perl perl-modules-5.40
+#20 6.076 0 upgraded, 31 newly installed, 0 to remove and 16 not upgraded.
+#20 6.076 Need to get 22.5 MB of archives.
+#20 6.076 After this operation, 120 MB of additional disk space will be used.
+#20 6.076 Get:1 http://deb.debian.org/debian trixie/main arm64 libexpat1 arm64 2.9.0-1~deb13u1 [114 kB]
+#20 6.088 Get:2 http://deb.debian.org/debian trixie/main arm64 perl-modules-5.40 all 5.40.1-6+deb13u1 [3014 kB]
+#20 6.132 Get:3 http://deb.debian.org/debian trixie/main arm64 libgdbm6t64 arm64 1.24-2 [74.0 kB]
+#20 6.134 Get:4 http://deb.debian.org/debian trixie/main arm64 libgdbm-compat4t64 arm64 1.24-2 [50.3 kB]
+#20 6.135 Get:5 http://deb.debian.org/debian trixie/main arm64 libperl5.40 arm64 5.40.1-6+deb13u1 [4138 kB]
+#20 6.184 Get:6 http://deb.debian.org/debian trixie/main arm64 perl arm64 5.40.1-6+deb13u1 [268 kB]
+#20 6.188 Get:7 http://deb.debian.org/debian trixie/main arm64 libbrotli1 arm64 1.1.0-2+deb13u1 [294 kB]
+#20 6.191 Get:8 http://deb.debian.org/debian trixie/main arm64 libffi8 arm64 3.4.8-2 [21.3 kB]
+#20 6.192 Get:9 http://deb.debian.org/debian trixie/main arm64 libp11-kit0 arm64 0.25.5-3 [409 kB]
+#20 6.197 Get:10 http://deb.debian.org/debian trixie/main arm64 libtasn1-6 arm64 4.20.0-2+deb13u1 [47.3 kB]
+#20 6.198 Get:11 http://deb.debian.org/debian trixie/main arm64 libgnutls30t64 arm64 3.8.9-3+deb13u4 [1379 kB]
+#20 6.213 Get:12 http://deb.debian.org/debian-security trixie-security/main arm64 libkrb5support0 arm64 1.21.3-5+deb13u2 [33.2 kB]
+#20 6.214 Get:13 http://deb.debian.org/debian trixie/main arm64 libcom-err2 arm64 1.47.2-3+b12 [24.9 kB]
+#20 6.215 Get:14 http://deb.debian.org/debian-security trixie-security/main arm64 libk5crypto3 arm64 1.21.3-5+deb13u2 [82.2 kB]
+#20 6.215 Get:15 http://deb.debian.org/debian trixie/main arm64 libkeyutils1 arm64 1.6.3-6 [9716 B]
+#20 6.216 Get:16 http://deb.debian.org/debian-security trixie-security/main arm64 libkrb5-3 arm64 1.21.3-5+deb13u2 [309 kB]
+#20 6.218 Get:17 http://deb.debian.org/debian-security trixie-security/main arm64 libgssapi-krb5-2 arm64 1.21.3-5+deb13u2 [128 kB]
+#20 6.219 Get:18 http://deb.debian.org/debian trixie/main arm64 libsasl2-modules-db arm64 2.1.28+dfsg1-9 [20.1 kB]
+#20 6.220 Get:19 http://deb.debian.org/debian trixie/main arm64 libsasl2-2 arm64 2.1.28+dfsg1-9 [55.6 kB]
+#20 6.222 Get:20 http://deb.debian.org/debian trixie/main arm64 libldap2 arm64 2.6.10+dfsg-1 [179 kB]
+#20 6.224 Get:21 http://deb.debian.org/debian trixie/main arm64 libnghttp2-14 arm64 1.64.0-1.1+deb13u2 [71.6 kB]
+#20 6.226 Get:22 http://deb.debian.org/debian trixie/main arm64 libnghttp3-9 arm64 1.8.0-1 [63.2 kB]
+#20 6.228 Get:23 http://deb.debian.org/debian trixie/main arm64 libngtcp2-16 arm64 1.11.0-1+deb13u1 [121 kB]
+#20 6.230 Get:24 http://deb.debian.org/debian trixie/main arm64 libngtcp2-crypto-gnutls8 arm64 1.11.0-1+deb13u1 [28.4 kB]
+#20 6.231 Get:25 http://deb.debian.org/debian trixie/main arm64 libpsl5t64 arm64 0.21.2-1.1+b1 [57.1 kB]
+#20 6.232 Get:26 http://deb.debian.org/debian trixie/main arm64 librtmp1 arm64 2.4+20151223.gitfa8646d.1-2+b5 [56.8 kB]
+#20 6.234 Get:27 http://deb.debian.org/debian trixie/main arm64 libssh2-1t64 arm64 1.11.1-1+deb13u2 [236 kB]
+#20 6.238 Get:28 http://deb.debian.org/debian trixie/main arm64 libcurl3t64-gnutls arm64 8.14.1-2+deb13u7 [354 kB]
+#20 6.243 Get:29 http://deb.debian.org/debian trixie/main arm64 liberror-perl all 0.17030-1 [26.9 kB]
+#20 6.244 Get:30 http://deb.debian.org/debian trixie/main arm64 git-man all 1:2.47.3-0+deb13u1 [2205 kB]
+#20 6.271 Get:31 http://deb.debian.org/debian trixie/main arm64 git arm64 1:2.47.3-0+deb13u1 [8666 kB]
+#20 6.668 debconf: unable to initialize frontend: Dialog
+#20 6.668 debconf: (TERM is not set, so the dialog frontend is not usable.)
+#20 6.668 debconf: falling back to frontend: Readline
+#20 6.669 debconf: unable to initialize frontend: Readline
+#20 6.669 debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/aarch64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/aarch64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/aarch64-linux-gnu/perl-base /usr/lib/aarch64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 31.)
+#20 6.669 debconf: falling back to frontend: Teletype
+#20 6.682 debconf: unable to initialize frontend: Teletype
+#20 6.682 debconf: (This frontend requires a controlling tty.)
+#20 6.682 debconf: falling back to frontend: Noninteractive
+#20 9.050 Fetched 22.5 MB in 0s (68.9 MB/s)
+#20 9.097 Selecting previously unselected package libexpat1:arm64.
+#20 9.097 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 9715 files and directories currently installed.)
+#20 9.130 Preparing to unpack .../00-libexpat1_2.9.0-1~deb13u1_arm64.deb ...
+#20 9.137 Unpacking libexpat1:arm64 (2.9.0-1~deb13u1) ...
+#20 9.208 Selecting previously unselected package perl-modules-5.40.
+#20 9.209 Preparing to unpack .../01-perl-modules-5.40_5.40.1-6+deb13u1_all.deb ...
+#20 9.212 Unpacking perl-modules-5.40 (5.40.1-6+deb13u1) ...
+#20 9.736 Selecting previously unselected package libgdbm6t64:arm64.
+#20 9.739 Preparing to unpack .../02-libgdbm6t64_1.24-2_arm64.deb ...
+#20 9.742 Unpacking libgdbm6t64:arm64 (1.24-2) ...
+#20 9.787 Selecting previously unselected package libgdbm-compat4t64:arm64.
+#20 9.789 Preparing to unpack .../03-libgdbm-compat4t64_1.24-2_arm64.deb ...
+#20 9.793 Unpacking libgdbm-compat4t64:arm64 (1.24-2) ...
+#20 9.835 Selecting previously unselected package libperl5.40:arm64.
+#20 9.837 Preparing to unpack .../04-libperl5.40_5.40.1-6+deb13u1_arm64.deb ...
+#20 9.840 Unpacking libperl5.40:arm64 (5.40.1-6+deb13u1) ...
+#20 10.45 Selecting previously unselected package perl.
+#20 10.45 Preparing to unpack .../05-perl_5.40.1-6+deb13u1_arm64.deb ...
+#20 10.46 Unpacking perl (5.40.1-6+deb13u1) ...
+#20 10.55 Selecting previously unselected package libbrotli1:arm64.
+#20 10.56 Preparing to unpack .../06-libbrotli1_1.1.0-2+deb13u1_arm64.deb ...
+#20 10.56 Unpacking libbrotli1:arm64 (1.1.0-2+deb13u1) ...
+#20 10.67 Selecting previously unselected package libffi8:arm64.
+#20 10.67 Preparing to unpack .../07-libffi8_3.4.8-2_arm64.deb ...
+#20 10.68 Unpacking libffi8:arm64 (3.4.8-2) ...
+#20 10.73 Selecting previously unselected package libp11-kit0:arm64.
+#20 10.73 Preparing to unpack .../08-libp11-kit0_0.25.5-3_arm64.deb ...
+#20 10.73 Unpacking libp11-kit0:arm64 (0.25.5-3) ...
+#20 10.85 Selecting previously unselected package libtasn1-6:arm64.
+#20 10.85 Preparing to unpack .../09-libtasn1-6_4.20.0-2+deb13u1_arm64.deb ...
+#20 10.85 Unpacking libtasn1-6:arm64 (4.20.0-2+deb13u1) ...
+#20 10.90 Selecting previously unselected package libgnutls30t64:arm64.
+#20 10.90 Preparing to unpack .../10-libgnutls30t64_3.8.9-3+deb13u4_arm64.deb ...
+#20 10.91 Unpacking libgnutls30t64:arm64 (3.8.9-3+deb13u4) ...
+#20 11.07 Selecting previously unselected package libkrb5support0:arm64.
+#20 11.07 Preparing to unpack .../11-libkrb5support0_1.21.3-5+deb13u2_arm64.deb ...
+#20 11.08 Unpacking libkrb5support0:arm64 (1.21.3-5+deb13u2) ...
+#20 11.13 Selecting previously unselected package libcom-err2:arm64.
+#20 11.13 Preparing to unpack .../12-libcom-err2_1.47.2-3+b12_arm64.deb ...
+#20 11.14 Unpacking libcom-err2:arm64 (1.47.2-3+b12) ...
+#20 11.19 Selecting previously unselected package libk5crypto3:arm64.
+#20 11.19 Preparing to unpack .../13-libk5crypto3_1.21.3-5+deb13u2_arm64.deb ...
+#20 11.19 Unpacking libk5crypto3:arm64 (1.21.3-5+deb13u2) ...
+#20 11.25 Selecting previously unselected package libkeyutils1:arm64.
+#20 11.25 Preparing to unpack .../14-libkeyutils1_1.6.3-6_arm64.deb ...
+#20 11.25 Unpacking libkeyutils1:arm64 (1.6.3-6) ...
+#20 11.30 Selecting previously unselected package libkrb5-3:arm64.
+#20 11.30 Preparing to unpack .../15-libkrb5-3_1.21.3-5+deb13u2_arm64.deb ...
+#20 11.30 Unpacking libkrb5-3:arm64 (1.21.3-5+deb13u2) ...
+#20 11.40 Selecting previously unselected package libgssapi-krb5-2:arm64.
+#20 11.40 Preparing to unpack .../16-libgssapi-krb5-2_1.21.3-5+deb13u2_arm64.deb ...
+#20 11.40 Unpacking libgssapi-krb5-2:arm64 (1.21.3-5+deb13u2) ...
+#20 11.47 Selecting previously unselected package libsasl2-modules-db:arm64.
+#20 11.47 Preparing to unpack .../17-libsasl2-modules-db_2.1.28+dfsg1-9_arm64.deb ...
+#20 11.48 Unpacking libsasl2-modules-db:arm64 (2.1.28+dfsg1-9) ...
+#20 11.52 Selecting previously unselected package libsasl2-2:arm64.
+#20 11.53 Preparing to unpack .../18-libsasl2-2_2.1.28+dfsg1-9_arm64.deb ...
+#20 11.53 Unpacking libsasl2-2:arm64 (2.1.28+dfsg1-9) ...
+#20 11.59 Selecting previously unselected package libldap2:arm64.
+#20 11.59 Preparing to unpack .../19-libldap2_2.6.10+dfsg-1_arm64.deb ...
+#20 11.59 Unpacking libldap2:arm64 (2.6.10+dfsg-1) ...
+#20 11.65 Selecting previously unselected package libnghttp2-14:arm64.
+#20 11.65 Preparing to unpack .../20-libnghttp2-14_1.64.0-1.1+deb13u2_arm64.deb ...
+#20 11.66 Unpacking libnghttp2-14:arm64 (1.64.0-1.1+deb13u2) ...
+#20 11.70 Selecting previously unselected package libnghttp3-9:arm64.
+#20 11.71 Preparing to unpack .../21-libnghttp3-9_1.8.0-1_arm64.deb ...
+#20 11.71 Unpacking libnghttp3-9:arm64 (1.8.0-1) ...
+#20 11.76 Selecting previously unselected package libngtcp2-16:arm64.
+#20 11.76 Preparing to unpack .../22-libngtcp2-16_1.11.0-1+deb13u1_arm64.deb ...
+#20 11.76 Unpacking libngtcp2-16:arm64 (1.11.0-1+deb13u1) ...
+#20 11.83 Selecting previously unselected package libngtcp2-crypto-gnutls8:arm64.
+#20 11.83 Preparing to unpack .../23-libngtcp2-crypto-gnutls8_1.11.0-1+deb13u1_arm64.deb ...
+#20 11.83 Unpacking libngtcp2-crypto-gnutls8:arm64 (1.11.0-1+deb13u1) ...
+#20 11.88 Selecting previously unselected package libpsl5t64:arm64.
+#20 11.88 Preparing to unpack .../24-libpsl5t64_0.21.2-1.1+b1_arm64.deb ...
+#20 11.89 Unpacking libpsl5t64:arm64 (0.21.2-1.1+b1) ...
+#20 11.94 Selecting previously unselected package librtmp1:arm64.
+#20 11.94 Preparing to unpack .../25-librtmp1_2.4+20151223.gitfa8646d.1-2+b5_arm64.deb ...
+#20 11.94 Unpacking librtmp1:arm64 (2.4+20151223.gitfa8646d.1-2+b5) ...
+#20 12.00 Selecting previously unselected package libssh2-1t64:arm64.
+#20 12.00 Preparing to unpack .../26-libssh2-1t64_1.11.1-1+deb13u2_arm64.deb ...
+#20 12.00 Unpacking libssh2-1t64:arm64 (1.11.1-1+deb13u2) ...
+#20 12.08 Selecting previously unselected package libcurl3t64-gnutls:arm64.
+#20 12.08 Preparing to unpack .../27-libcurl3t64-gnutls_8.14.1-2+deb13u7_arm64.deb ...
+#20 12.08 Unpacking libcurl3t64-gnutls:arm64 (8.14.1-2+deb13u7) ...
+#20 12.17 Selecting previously unselected package liberror-perl.
+#20 12.17 Preparing to unpack .../28-liberror-perl_0.17030-1_all.deb ...
+#20 12.18 Unpacking liberror-perl (0.17030-1) ...
+#20 12.22 Selecting previously unselected package git-man.
+#20 12.22 Preparing to unpack .../29-git-man_1%3a2.47.3-0+deb13u1_all.deb ...
+#20 12.22 Unpacking git-man (1:2.47.3-0+deb13u1) ...
+#20 12.42 Selecting previously unselected package git.
+#20 12.43 Preparing to unpack .../30-git_1%3a2.47.3-0+deb13u1_arm64.deb ...
+#20 12.44 Unpacking git (1:2.47.3-0+deb13u1) ...
+#20 13.19 Setting up libexpat1:arm64 (2.9.0-1~deb13u1) ...
+#20 13.20 Setting up libkeyutils1:arm64 (1.6.3-6) ...
+#20 13.21 Setting up libgdbm6t64:arm64 (1.24-2) ...
+#20 13.22 Setting up libgdbm-compat4t64:arm64 (1.24-2) ...
+#20 13.23 Setting up libbrotli1:arm64 (1.1.0-2+deb13u1) ...
+#20 13.23 Setting up libpsl5t64:arm64 (0.21.2-1.1+b1) ...
+#20 13.24 Setting up libnghttp2-14:arm64 (1.64.0-1.1+deb13u2) ...
+#20 13.25 Setting up libcom-err2:arm64 (1.47.2-3+b12) ...
+#20 13.26 Setting up libkrb5support0:arm64 (1.21.3-5+deb13u2) ...
+#20 13.27 Setting up libsasl2-modules-db:arm64 (2.1.28+dfsg1-9) ...
+#20 13.28 Setting up libk5crypto3:arm64 (1.21.3-5+deb13u2) ...
+#20 13.29 Setting up libsasl2-2:arm64 (2.1.28+dfsg1-9) ...
+#20 13.29 Setting up libnghttp3-9:arm64 (1.8.0-1) ...
+#20 13.30 Setting up libffi8:arm64 (3.4.8-2) ...
+#20 13.31 Setting up perl-modules-5.40 (5.40.1-6+deb13u1) ...
+#20 13.32 Setting up libtasn1-6:arm64 (4.20.0-2+deb13u1) ...
+#20 13.33 Setting up git-man (1:2.47.3-0+deb13u1) ...
+#20 13.34 Setting up libngtcp2-16:arm64 (1.11.0-1+deb13u1) ...
+#20 13.35 Setting up libkrb5-3:arm64 (1.21.3-5+deb13u2) ...
+#20 13.36 Setting up libssh2-1t64:arm64 (1.11.1-1+deb13u2) ...
+#20 13.37 Setting up libldap2:arm64 (2.6.10+dfsg-1) ...
+#20 13.37 Setting up libperl5.40:arm64 (5.40.1-6+deb13u1) ...
+#20 13.38 Setting up perl (5.40.1-6+deb13u1) ...
+#20 13.40 Setting up libp11-kit0:arm64 (0.25.5-3) ...
+#20 13.41 Setting up libgssapi-krb5-2:arm64 (1.21.3-5+deb13u2) ...
+#20 13.42 Setting up libgnutls30t64:arm64 (3.8.9-3+deb13u4) ...
+#20 13.43 Setting up liberror-perl (0.17030-1) ...
+#20 13.44 Setting up librtmp1:arm64 (2.4+20151223.gitfa8646d.1-2+b5) ...
+#20 13.45 Setting up libngtcp2-crypto-gnutls8:arm64 (1.11.0-1+deb13u1) ...
+#20 13.46 Setting up libcurl3t64-gnutls:arm64 (8.14.1-2+deb13u7) ...
+#20 13.47 Setting up git (1:2.47.3-0+deb13u1) ...
+#20 13.49 Processing triggers for libc-bin (2.41-12+deb13u4) ...
+#20 13.63 Cloning into '/sparrow'...
+#20 17.28     Updating crates.io index
+#20 17.93      Locking 255 packages to highest Rust 1.90 compatible versions
+#20 17.95       Adding generic-array v0.14.7 (available: v0.14.9)
+#20 17.96       Adding jiff v0.2.46 (available: v1.0.3)
+#20 18.02  Downloading crates ...
+#20 18.10   Downloaded anstyle-query v1.1.5
+#20 18.10   Downloaded anstyle-parse v1.0.0
+#20 18.11   Downloaded anyhow v1.0.105
+#20 18.12   Downloaded float_next_after v2.0.0
+#20 18.12   Downloaded anstream v1.0.0
+#20 18.12   Downloaded anstyle v1.0.14
+#20 18.13   Downloaded geo-types v0.7.21
+#20 18.13   Downloaded crossbeam-utils v0.8.23
+#20 18.14   Downloaded geographiclib-rs v0.2.7
+#20 18.15   Downloaded getrandom v0.4.3
+#20 18.15   Downloaded document-features v0.2.12
+#20 18.16   Downloaded strsim v0.11.1
+#20 18.16   Downloaded unicode-ident v1.0.27
+#20 18.16   Downloaded autocfg v1.5.1
+#20 18.17   Downloaded either v1.19.0
+#20 18.17   Downloaded geo v0.33.1
+#20 18.21   Downloaded stable_deref_trait v1.2.1
+#20 18.21   Downloaded version_check v0.9.5
+#20 18.21   Downloaded heapless v0.8.0
+#20 18.22   Downloaded rand v0.10.4
+#20 18.22   Downloaded crossbeam-epoch v0.9.21
+#20 18.23   Downloaded is_terminal_polyfill v1.70.2
+#20 18.23   Downloaded quote v1.0.47
+#20 18.24   Downloaded rayon v1.12.0
+#20 18.25   Downloaded utf8parse v0.2.2
+#20 18.25   Downloaded approx v0.5.1
+#20 18.26   Downloaded float-cmp v0.10.0
+#20 18.26   Downloaded serde_derive v1.0.229
+#20 18.27   Downloaded thiserror v2.0.21
+#20 18.28   Downloaded cfg_aliases v0.2.2
+#20 18.28   Downloaded clap_derive v4.6.9
+#20 18.28   Downloaded crossbeam-deque v0.8.8
+#20 18.28   Downloaded i_key_sort v0.10.3
+#20 18.29   Downloaded litrs v1.1.0
+#20 18.29   Downloaded log v0.4.35
+#20 18.30   Downloaded num-traits v0.2.19
+#20 18.30   Downloaded ordered-float v5.5.1
+#20 18.31   Downloaded proc-macro2 v1.0.107
+#20 18.31   Downloaded rand_pcg v0.10.3
+#20 18.31   Downloaded serde v1.0.229
+#20 18.32   Downloaded smallvec v1.16.6
+#20 18.32   Downloaded thiserror-impl v2.0.21
+#20 18.33   Downloaded zmij v1.0.23
+#20 18.33   Downloaded cfg-if v1.0.5
+#20 18.33   Downloaded chacha20 v0.10.2
+#20 18.34   Downloaded clap v4.6.10
+#20 18.35   Downloaded clap_lex v1.1.2
+#20 18.35   Downloaded i_shape v1.18.0
+#20 18.36   Downloaded itertools v0.15.0
+#20 18.37   Downloaded jiff-core v0.1.8
+#20 18.38   Downloaded robust v1.2.0
+#20 18.39   Downloaded sif-itree v0.4.1
+#20 18.40   Downloaded svg v0.18.0
+#20 18.40   Downloaded bitflags v2.13.2
+#20 18.41   Downloaded clap_builder v4.6.10
+#20 18.42   Downloaded colorchoice v1.0.5
+#20 18.42   Downloaded ctrlc v3.5.3
+#20 18.42   Downloaded fern v0.7.1
+#20 18.43   Downloaded hash32 v0.3.1
+#20 18.43   Downloaded i_float v1.16.0
+#20 18.44   Downloaded i_overlay v4.5.2
+#20 18.48   Downloaded dtoa v1.0.11
+#20 18.48   Downloaded heck v0.5.0
+#20 18.48   Downloaded libm v0.2.16
+#20 18.50   Downloaded syn v2.0.119
+#20 18.52   Downloaded i_tree v0.18.0
+#20 18.53   Downloaded itoa v1.0.19
+#20 18.53   Downloaded serde_core v1.0.229
+#20 18.53   Downloaded tap v1.0.1
+#20 18.53   Downloaded byteorder v1.5.0
+#20 18.54   Downloaded jiff-static v0.2.46
+#20 18.54   Downloaded jiff v0.2.46
+#20 18.57   Downloaded slotmap v1.1.1
+#20 18.57   Downloaded num_cpus v1.17.0
+#20 18.58   Downloaded jagua-rs v2.0.0
+#20 18.59   Downloaded rstar v0.12.2
+#20 18.60   Downloaded nix v0.32.0
+#20 18.62   Downloaded rand_core v0.10.1
+#20 18.62   Downloaded rayon-core v1.13.0
+#20 18.63   Downloaded serde_json v1.0.154
+#20 18.64   Downloaded memchr v2.8.3
+#20 18.65   Downloaded numfmt v1.2.0
+#20 18.65   Downloaded rand_distr v0.6.0
+#20 18.66   Downloaded syn v3.0.10
+#20 18.68   Downloaded libc v0.2.191
+#20 18.84    Compiling libm v0.2.16
+#20 18.84    Compiling proc-macro2 v1.0.107
+#20 18.84    Compiling unicode-ident v1.0.27
+#20 18.84    Compiling quote v1.0.47
+#20 18.85    Compiling autocfg v1.5.1
+#20 18.85    Compiling libc v0.2.191
+#20 18.85    Compiling cfg-if v1.0.5
+#20 18.85    Compiling crossbeam-utils v0.8.23
+#20 18.86    Compiling rand_core v0.10.1
+#20 18.86    Compiling heapless v0.8.0
+#20 18.86    Compiling crossbeam-epoch v0.9.21
+#20 18.86    Compiling byteorder v1.5.0
+#20 18.95    Compiling getrandom v0.4.3
+#20 19.00    Compiling crossbeam-deque v0.8.8
+#20 19.08    Compiling serde_core v1.0.229
+#20 19.12    Compiling hash32 v0.3.1
+#20 19.22    Compiling thiserror v2.0.21
+#20 19.22    Compiling stable_deref_trait v1.2.1
+#20 19.29    Compiling chacha20 v0.10.2
+#20 19.29    Compiling rayon-core v1.13.0
+#20 19.35    Compiling smallvec v1.16.6
+#20 19.39    Compiling version_check v0.9.5
+#20 19.41    Compiling num-traits v0.2.19
+#20 19.60    Compiling i_tree v0.18.0
+#20 19.72    Compiling zmij v1.0.23
+#20 19.73    Compiling slotmap v1.1.1
+#20 19.77    Compiling i_key_sort v0.10.3
+#20 19.90    Compiling utf8parse v0.2.2
+#20 20.03    Compiling either v1.19.0
+#20 20.11    Compiling serde v1.0.229
+#20 20.18    Compiling anyhow v1.0.105
+#20 20.19    Compiling log v0.4.35
+#20 20.22    Compiling cfg_aliases v0.2.2
+#20 20.31    Compiling nix v0.32.0
+#20 20.38    Compiling syn v3.0.10
+#20 20.60    Compiling anstyle-parse v1.0.0
+#20 20.62    Compiling rand_pcg v0.10.3
+#20 20.64    Compiling sif-itree v0.4.1
+#20 20.68    Compiling anstyle v1.0.14
+#20 20.73    Compiling serde_json v1.0.154
+#20 20.78    Compiling itoa v1.0.19
+#20 20.80    Compiling float_next_after v2.0.0
+#20 20.84    Compiling is_terminal_polyfill v1.70.2
+#20 20.92    Compiling colorchoice v1.0.5
+#20 20.97    Compiling robust v1.2.0
+#20 20.99    Compiling anstyle-query v1.1.5
+#20 21.03    Compiling litrs v1.1.0
+#20 21.08    Compiling itertools v0.15.0
+#20 21.11    Compiling anstream v1.0.0
+#20 21.59    Compiling i_float v1.16.0
+#20 21.98    Compiling geographiclib-rs v0.2.7
+#20 22.03    Compiling rayon v1.12.0
+#20 22.15    Compiling i_shape v1.18.0
+#20 22.17    Compiling document-features v0.2.12
+#20 22.21    Compiling dtoa v1.0.11
+#20 22.33    Compiling strsim v0.11.1
+#20 22.50    Compiling rand v0.10.4
+#20 22.54    Compiling clap_lex v1.1.2
+#20 22.66    Compiling memchr v2.8.3
+#20 22.95    Compiling i_overlay v4.5.2
+#20 23.02    Compiling svg v0.18.0
+#20 23.30    Compiling rstar v0.12.2
+#20 23.53    Compiling approx v0.5.1
+#20 23.55    Compiling float-cmp v0.10.0
+#20 23.69    Compiling ordered-float v5.5.1
+#20 23.71    Compiling heck v0.5.0
+#20 23.78    Compiling bitflags v2.13.2
+#20 23.90    Compiling rand_distr v0.6.0
+#20 24.14    Compiling clap_builder v4.6.10
+#20 24.20    Compiling numfmt v1.2.0
+#20 24.26    Compiling tap v1.0.1
+#20 24.49    Compiling jiff-core v0.1.8
+#20 24.58    Compiling num_cpus v1.17.0
+#20 24.60    Compiling fern v0.7.1
+#20 25.70    Compiling ctrlc v3.5.3
+#20 25.74    Compiling jiff v0.2.46
+#20 25.91    Compiling thiserror-impl v2.0.21
+#20 25.92    Compiling serde_derive v1.0.229
+#20 26.08    Compiling clap_derive v4.6.9
+#20 27.89    Compiling geo-types v0.7.21
+#20 28.52    Compiling clap v4.6.10
+#20 28.67    Compiling geo v0.33.1
+#20 35.62    Compiling jagua-rs v2.0.0
+#20 38.64    Compiling sparrow v0.3.0 (/sparrow)
+#20 47.03    Compiling sparrow-cli v0.3.0 (/sparrow/cli)
+#20 84.87     Finished `release` profile [optimized] target(s) in 1m 07s
+#20 DONE 85.0s
+
+#21 [stage-2  5/11] COPY --from=builder /dist-pdm-server /usr/local/bin/pdm-server
+#21 DONE 0.1s
+
+#22 [stage-2  6/11] COPY --from=builder /dist-pdm-cli /usr/local/bin/pdm-cli
+#22 DONE 0.1s
+
+#23 [stage-2  7/11] COPY --from=builder /dist-sparrow /usr/local/bin/sparrow
+#23 DONE 0.1s
+
+#24 [stage-2  8/11] COPY --from=builder /dist-solidcraft-cli /usr/local/bin/solidcraft-cli
+#24 DONE 0.8s
+
+#25 [stage-2  9/11] COPY --from=builder /dist-solvecraft-cli /usr/local/bin/solvecraft-cli
+#25 DONE 0.0s
+
+#26 [stage-2 10/11] COPY --from=builder /src/crates/pdm-api/static /opt/pdm/portal
+#26 DONE 0.2s
+
+#27 [stage-2 11/11] COPY --from=web-editors /portal/editors /opt/pdm/portal/editors
+#27 DONE 0.5s
+
+#28 exporting to image
+#28 exporting layers
+#28 exporting layers 30.3s done
+#28 exporting manifest sha256:00649339d878c4f5defd9852a4ae4248dd49a2730460e313118b9a782a83dc78 0.0s done
+#28 exporting config sha256:2681f2167a4c412711584047db16d95950ea42706d2f682b49fff096e8456484 0.0s done
+#28 exporting attestation manifest sha256:cf891c1f001e9765a4d3ad27bfcd5fccaa03a52538ad890ce0e938964cc55de0 0.0s done
+#28 exporting manifest list sha256:1b3a5c22a5010a7406cae69899b4da81bfb4946122a30551edb4e6c869dadecb 0.0s done
+#28 naming to docker.io/library/docker-pdm:V.01-82 done
+#28 unpacking to docker.io/library/docker-pdm:V.01-82
+#28 unpacking to docker.io/library/docker-pdm:V.01-82 9.7s done
+#28 DONE 40.1s
+
+#29 resolving provenance for metadata file
+#29 DONE 0.0s
+ Image docker-pdm:V.01-82 Built 
+ Container docker-minio-1 Running 
+ Container docker-postgres-1 Running 
+ Container docker-pdm-worker-1 Recreate 
+ Container docker-pdm-1 Recreate 
+ Container docker-pdm-worker-1 Recreated 
+ Container docker-pdm-1 Recreated 
+ Container docker-postgres-1 Waiting 
+ Container docker-postgres-1 Healthy 
+ Container docker-pdm-worker-1 Starting 
+ Container docker-pdm-1 Starting 
+ Container docker-pdm-worker-1 Started 
+ Container docker-pdm-1 Started 

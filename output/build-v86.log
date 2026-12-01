@@ -1,0 +1,106 @@
+[build-dev] baking commit e6e56cd2, build tag V.01-86 into the image…
+ Image docker-pdm:V.01-86 Pulling 
+ Image docker-pdm:V.01-86 Error pull access denied for docker-pdm, repository does not exist or may require 'docker login'
+ Image docker-pdm:V.01-86 Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 633B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile.dev
+#2 transferring dockerfile: 4.76kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/rust:1.99-slim
+#3 DONE 0.0s
+
+#4 [internal] load metadata for docker.io/library/debian:trixie-slim
+#4 DONE 0.3s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 290B 0.0s done
+#5 DONE 0.0s
+
+#6 [builder 1/7] FROM docker.io/library/rust:1.99-slim@sha256:b8e062b1c3a80183df83d9ba187cadd2b5ab84bc78d453dbfeb2fccd5f982247
+#6 resolve docker.io/library/rust:1.99-slim@sha256:b8e062b1c3a80183df83d9ba187cadd2b5ab84bc78d453dbfeb2fccd5f982247 0.0s done
+#6 DONE 0.0s
+
+#7 [web-editors 1/4] FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+#7 resolve docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 552.34kB 0.6s done
+#8 DONE 0.7s
+
+#9 [builder 2/7] WORKDIR /src
+#9 CACHED
+
+#10 [builder 3/7] COPY solidCraft-WPDM/ /cad/
+#10 CACHED
+
+#11 [builder 4/7] COPY solidcraft-pdm/ /src/
+#11 DONE 0.3s
+
+#12 [builder 5/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/cad/.target-tmp     cd /cad     && CARGO_TARGET_DIR=/cad/.target-tmp cargo build --release -p solidcraft-cli     && cp .target-tmp/release/solvecraft-cli /dist-solvecraft-cli     && (cp .target-tmp/release/solidcraft-cli /dist-solidcraft-cli 2>/dev/null || cp /dist-solvecraft-cli /dist-solidcraft-cli)
+#12 0.895     Finished `release` profile [optimized + debuginfo] target(s) in 0.55s
+#12 DONE 1.8s
+
+#13 [builder 6/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/src/target     cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli
+#13 0.880    Compiling pdm-db v0.1.0 (/src/crates/pdm-db)
+#13 0.881    Compiling pdm-update v0.1.0 (/src/crates/pdm-update)
+#13 0.881    Compiling pdm-api v0.1.0 (/src/crates/pdm-api)
+#13 1.082 error[E0433]: cannot find `revision` in `pdm_core`
+#13 1.082     --> crates/pdm-db/src/lib.rs:3491:18
+#13 1.082      |
+#13 1.082 3491 |     Ok(pdm_core::revision::next_revision_label(
+#13 1.082      |                  ^^^^^^^^ could not find `revision` in `pdm_core`
+#13 1.082 
+#13 2.186 warning: constant `CAD_CLI_MAX_DOWNLOAD_BYTES` is never used
+#13 2.186   --> crates/pdm-update/src/lib.rs:43:7
+#13 2.186    |
+#13 2.186 43 | const CAD_CLI_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+#13 2.186    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^
+#13 2.186    |
+#13 2.186    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+#13 2.186 
+#13 3.688 warning: `pdm-update` (lib) generated 1 warning
+#13 3.942 For more information about this error, try `rustc --explain E0433`.
+#13 3.967 error: could not compile `pdm-db` (lib) due to 1 previous error
+#13 ERROR: process "/bin/sh -c cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli" did not complete successfully: exit code: 101
+------
+ > [builder 6/7] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/usr/local/cargo/git     --mount=type=cache,target=/src/target     cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli:
+2.186   --> crates/pdm-update/src/lib.rs:43:7
+2.186    |
+2.186 43 | const CAD_CLI_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+2.186    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^
+2.186    |
+2.186    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+2.186 
+3.688 warning: `pdm-update` (lib) generated 1 warning
+3.942 For more information about this error, try `rustc --explain E0433`.
+3.967 error: could not compile `pdm-db` (lib) due to 1 previous error
+------
+Dockerfile.dev:41
+
+--------------------
+
+  40 |         && (cp .target-tmp/release/solidcraft-cli /dist-solidcraft-cli 2>/dev/null || cp /dist-solvecraft-cli /dist-solidcraft-cli)
+
+  41 | >>> RUN --mount=type=cache,target=/usr/local/cargo/registry \
+
+  42 | >>>     --mount=type=cache,target=/usr/local/cargo/git \
+
+  43 | >>>     --mount=type=cache,target=/src/target \
+
+  44 | >>>     cargo build --release -p pdm-server -p pdm-cli \
+
+  45 | >>>     && cp target/release/pdm-server /dist-pdm-server \
+
+  46 | >>>     && cp target/release/pdm-cli /dist-pdm-cli
+
+  47 |     # Sparrow nesting engine (pinned commit; MIT, with MPL-2.0 jagua-rs). The worker
+
+--------------------
+
+failed to solve: process "/bin/sh -c cargo build --release -p pdm-server -p pdm-cli     && cp target/release/pdm-server /dist-pdm-server     && cp target/release/pdm-cli /dist-pdm-cli" did not complete successfully: exit code: 101
+

@@ -1947,10 +1947,10 @@ function openNestFromRoute(v){
 async function viewJobs(v){
   const d = await api("GET", "/jobs?limit=100");
   const jobs = d.jobs || [];
-  v.innerHTML = "<div class='head'><h2>Jobs</h2><span class='dim'>" +
-    (jobs.length >= 100 ? "The latest 100 background jobs" :
-      jobs.length + " recent background job" + (jobs.length === 1 ? "" : "s")) +
-    ": conversions, previews, imports and nests. Work past the task limit waits in the queue.</span></div>" + jobsTable(jobs);
+  v.innerHTML = "<div class='head'><h2>Jobs</h2><span class='dim'><span id='jobscount'>" +
+    jobsCountText(jobs.length) + "</span>" +
+    ": conversions, previews, imports and nests. Work past the task limit waits in the queue.</span></div>" +
+    "<div id='jobslist'>" + jobsTable(jobs) + "</div>";
 }
 
 // ── keyboard and focus ──────────────────────────────────────────────────
@@ -2087,6 +2087,7 @@ function feedIcon(action){
     "approval.approve":"ic-approval", "approval.reject":"ic-approval",
     "item.comment":"ic-comment", "folder.created":"ic-folder", "project.created":"ic-project",
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
+    "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
@@ -2131,6 +2132,12 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  "project.external_id_set":"set an external ID on project {t}",
+  "project.external_id_removed":"removed an external ID from project {t}",
+  "production_job.created":"added a production job for {t}",
+  "production_job.status_changed":"changed the status of a production job for {t}",
+  "print_job.created":"added a print job for {t}",
+  "print_job.status_changed":"changed the status of a print job for {t}",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -2149,7 +2156,7 @@ const DETAIL_LABELS = {
   filename:"File", part_number:"Part number", name:"Name", project:"Project",
   description:"Description", display_name:"Name", email:"Email", role:"Role", active:"Active",
   token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
-  size_bytes:"Size",
+  size_bytes:"Size", system:"System", external_id:"External ID", previous:"Replaced", status:"Status",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
@@ -2169,8 +2176,21 @@ function formatDetail(ev){
     // The decision is already in the sentence (approval.approve / approval.reject).
     if (k === "sha256" || k === "version" || k === "decision" || k === "id") continue;
     let val;
-    if (k === "project_id"){ if (!PMAP[v]) continue; out.push(["Project", clipText(PMAP[v].name, 120)]); continue; }
-    if (k === "from" || k === "to") val = lifecycleLabel(v);
+    // Left out when the sentence names the project itself, or names a part (an item or a job's item):
+    // most events carry the project now, and every feed line would repeat it.
+    if (k === "project_id"){
+      if (!PMAP[v] || ev.object_type === "project" || d.part_number) continue;
+      out.push(["Project", clipText(PMAP[v].name, 120)]); continue;
+    }
+    // Checked before the "_id" rule below, which would leave the external ID out. The system goes
+    // first, so the pair reads "System: crm · External ID: 1042" whatever the key order.
+    if (k === "system" && d.external_id != null) continue;
+    if (k === "external_id"){
+      if (d.system != null && d.system !== "") out.push([DETAIL_LABELS.system, clipText(String(d.system), 120)]);
+      out.push([DETAIL_LABELS.external_id, clipText(String(v), 120)]); continue;
+    }
+    if (k === "status") val = humanize(v);
+    else if (k === "from" || k === "to") val = lifecycleLabel(v);
     else if (k === "owner_id"){ val = userName(v); if (!val) continue; }
     else if (k === "assignees"){
       const ids = Array.isArray(v) ? v : [v];
@@ -2843,6 +2863,7 @@ function ncDefaultState(){
     margin: 0.39, grain: "along_length", corner: "lower_left", fill: "auto",
     guillotine: false, autoOrigins: true, ssd: 0, originX: 0, originY: 0,
     spacingX: 0.2, spacingY: 0.2, addLabels: false, optPairs: false, fillAll: false,
+    nestInCutouts: false,
     partUnit: "auto",
     // Panel bookkeeping. The org defaults are applied once per fresh panel, so
     // leaving the view and coming back keeps the user's edits.
@@ -2868,6 +2889,7 @@ function ncApplyDefaults(d){
   if (d.nestingCorner) NC.corner = d.nestingCorner;
   if (d.guillotine != null) NC.guillotine = d.guillotine;
   if (d.addPartLabels != null) NC.addLabels = d.addPartLabels;
+  if (d.nestInCutouts != null) NC.nestInCutouts = d.nestInCutouts;
   if (d.partUnit) NC.partUnit = d.partUnit;
 }
 
@@ -3346,6 +3368,7 @@ function ncPartParamsHtml(){
         ncLenInput("nc_spy", "Part spacing, vertical", NC.spacingY, "spacingY") +
       "</div>" +
       "<div class='nc-row'><label class='nc-check'><input id='nc_addlabels' type='checkbox'" + (NC.addLabels?" checked":"") + "> Add part labels</label></div>" +
+      "<div class='nc-row'><label class='nc-check'><input id='nc_nestcutouts' type='checkbox'" + (NC.nestInCutouts?" checked":"") + "> Nest in cut-outs</label></div>" +
       "<div class='nc-row'><label>Part source unit<select id='nc_punit'>" + ncOpt([["auto","Auto (file units)"],["in","Inches"],["mm","Millimetres"]], NC.partUnit) + "</select></label></div>" +
       ncAdvisory("ncAdvAll",
         "<div class='nc-row2'>" +
@@ -3425,6 +3448,7 @@ function ncBindParams(){
   ncBindLen("nc_spx", v => { NC.spacingX = v; });
   ncBindLen("nc_spy", v => { NC.spacingY = v; });
   ncBind("nc_addlabels", t => NC.addLabels = t.checked);
+  ncBind("nc_nestcutouts", t => NC.nestInCutouts = t.checked);
   ncBind("nc_optpairs", t => NC.optPairs = t.checked);
   ncBind("nc_fillall", t => NC.fillAll = t.checked);
   ncBind("nc_punit", t => NC.partUnit = t.value);
@@ -3554,6 +3578,7 @@ async function queueLaserNest(){
     auto_sheet_origins: NC.autoOrigins,
     fill_all_sheets: NC.fillAll,
     optimized_pairs: NC.optPairs,
+    nest_in_cutouts: NC.nestInCutouts,
     default_part_unit: NC.partUnit !== "auto" ? NC.partUnit : undefined,
     parts: lines,
   };
@@ -3617,6 +3642,7 @@ function editNestAsNew(n, parts){
   NC.fill = n.fill_direction || "auto";
   NC.guillotine = !!n.guillotine; NC.autoOrigins = n.auto_sheet_origins !== false;
   NC.addLabels = !!n.add_part_labels; NC.optPairs = !!n.optimized_pairs; NC.fillAll = !!n.fill_all_sheets;
+  NC.nestInCutouts = !!n.nest_in_cutouts;
   // Stored as a concrete unit; "mm" behaves like Auto (a file's own units win).
   NC.partUnit = n.default_part_unit === "in" ? "in" : "auto";
   NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => ({
@@ -3668,7 +3694,7 @@ async function viewLaserNests(v){
     "</div>" +
     "<button class='primary' id='lnNew'>+ New nest</button></div>" +
     (nests.length
-      ? "<div class='card ln-list'>" + nests.map(n => nestRow(n)).join("") + "</div>"
+      ? "<div class='card ln-list'>" + nests.map(n => nestRow(n, typeof TASKS !== "undefined" ? TASKS.jobs : null)).join("") + "</div>"
       : emptyState("ic-sheet-metal", "No nests yet",
           "Create one from sheet-metal parts, or from the Items view."));
   $("ln-disp").onclick = e => {
@@ -3694,12 +3720,14 @@ function nestErrorText(err){
   return (k === 1 ? "1 copy" : k + " copies") + " did not fit. Add a sheet size, allow more sheets or " +
     "reduce quantities, then use Edit and re-run. Details: " + esc(err);
 }
-function nestRow(n){
+function nestRow(n, jobs){
   const u = smDisp();
   const grain = (n.grain_direction && n.grain_direction !== "any")
     ? " · grain " + esc(n.grain_direction.replace("along_","")) : "";
-  return "<div class='ln-row' data-id='" + n.id + "'>" +
+  const prog = (typeof nestProgressInner === "function") ? nestProgressInner(n, jobs) : "";
+  return "<div class='ln-row' data-id='" + n.id + "' data-status='" + esc(n.status) + "'>" +
     "<div class='ln-top'><b>" + esc(n.name) + "</b> " + statusPill(n.status) +
+    " <span class='ln-prog'>" + prog + "</span>" +
     (n.stale ? " <span class='badge'>stale</span>" : "") +
     " <span class='dim'>" + fmtSize(n.stock_width_mm, n.stock_height_mm, u) +
     grain +
@@ -3709,10 +3737,13 @@ function nestRow(n){
     "<div class='ln-detail' id='ln-" + n.id + "'></div>" +
     "</div>";
 }
-async function toggleNestDetail(row){
+async function toggleNestDetail(row, force){
   const id = row.dataset.id;
   const box = document.getElementById("ln-" + id);
-  if (box.dataset.loaded === "1"){ box.style.display = box.style.display === "none" ? "" : "none"; return; }
+  if (!box) return;
+  // A poll that sees a new status passes force so an open nest loads its sheets
+  // instead of only folding shut.
+  if (box.dataset.loaded === "1" && !force){ box.style.display = box.style.display === "none" ? "" : "none"; return; }
   box.style.display = "";
   box.innerHTML = "<span class='dim'>loading…</span>";
   try {
@@ -4379,10 +4410,22 @@ function taskSummary(jobs){
   if (!n && !q) return { label:"Tasks", pct:0, indeterminate:false, idle:true };
   const known = g.running.map(j => j.progress).filter(p => typeof p === "number");
   const pct = known.length ? Math.round(known.reduce((a, b) => a + b, 0) / known.length) : 0;
-  return {
-    label: (n ? n + " running" : "Idle") + (q ? " · " + q + " queued" : ""),
-    pct, indeterminate: n > 0 && !known.length, idle: false
-  };
+  let label = (n ? n + " running" : "Idle") + (q ? " · " + q + " queued" : "");
+  // One running task: the stage is more useful than "1 running" while the bar sits
+  // on a coarse percent (most kinds report a single step until they finish).
+  if (n === 1){
+    const only = g.running[0];
+    const note = only.progress_note && only.progress_note !== "Starting" && only.progress_note !== "Done"
+      ? only.progress_note : "";
+    const pctBit = typeof only.progress === "number" ? only.progress + "%" : "";
+    const stage = [note, pctBit].filter(Boolean).join(" ");
+    if (stage) label = stage + (q ? " · " + q + " queued" : "");
+  }
+  return { label, pct, indeterminate: n > 0 && !known.length, idle: false };
+}
+function jobsCountText(n){
+  return n >= 100 ? "The latest 100 background jobs" :
+    n + " recent background job" + (n === 1 ? "" : "s");
 }
 function progressBarHtml(pct, indeterminate, wide){
   const w = Math.max(0, Math.min(100, Number(pct) || 0));
@@ -4462,29 +4505,121 @@ function paintTasks(jobs){
       }
     }
   }
-  if (ROUTE.name === "jobs" || ROUTE.name === "dashboard"){
-    for (const j of TASKS.jobs){
-      const row = document.querySelector("tr[data-jid='" + String(j.id).replace(/"/g, "") + "']");
-      if (!row || row.children.length < 3) continue;
-      const pill = row.children[1].querySelector(".jobstat");
-      if (pill){
-        pill.textContent = jobStateLabel(j.status);
-        pill.className = "jobstat " + (j.status === "done" ? "done" : (j.status === "failed" || j.status === "dead" ? "failed" : (j.status === "queued" ? "pending" : "active")));
-      }
-      row.children[2].innerHTML = jobProgressHtml(j);
-    }
+}
+// Replace one jobs table. The active list drops a job the moment it finishes,
+// so a cell patched from that list stays on "Running" forever. The Jobs page
+// therefore redraws the latest 100, and the dashboard redraws Active jobs.
+function paintJobList(id, list){
+  const el = document.getElementById(id);
+  if (!el) return;
+  const html = jobsTable(list || []);
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;
+}
+// Progress for a nest row, from the job that carries that nest id. Empty once
+// the nest has left the queue, so a finished row keeps its status pill only.
+function nestProgressInner(n, jobs){
+  if (!n || !jobs || (n.status !== "running" && n.status !== "queued")) return "";
+  const job = jobs.find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
+    (j.status === "running" || j.status === "queued"));
+  if (!job || job.status !== "running") return "";
+  const known = typeof job.progress === "number";
+  const note = job.progress_note && job.progress_note !== "Starting" && job.progress_note !== "Done"
+    ? " <span class='dim'>" + esc(job.progress_note) + "</span>" : "";
+  return progressBarHtml(known ? job.progress : 0, !known, false) + note;
+}
+function nestListSignature(n, jobs){
+  const job = (jobs || []).find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
+    (j.status === "running" || j.status === "queued"));
+  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "",
+    job ? [job.status, typeof job.progress === "number" ? job.progress : "", job.progress_note || ""].join(":") : ""
+  ].join("|");
+}
+// Patch the nest list without rebuilding an open detail. A status change on an
+// open nest reloads that detail in place (sheets appear when the run finishes).
+function paintNestList(nests, jobs){
+  if (typeof NC !== "undefined" && NC.active) return;
+  const view = document.getElementById("view");
+  if (!view) return;
+  let list = view.querySelector(".ln-list");
+  if (!list){
+    if (!nests.length) return;
+    const empty = view.querySelector(".empty");
+    if (!empty || !empty.replaceWith) return;
+    list = document.createElement("div");
+    list.className = "card ln-list";
+    empty.replaceWith(list);
   }
+  const rows = new Map([...list.querySelectorAll(".ln-row")].map(row => [row.dataset.id, row]));
+  const frag = document.createDocumentFragment();
+  const reopen = [];
+  for (const n of nests){
+    const id = String(n.id);
+    const prev = rows.get(id);
+    const sig = nestListSignature(n, jobs);
+    if (prev && prev.dataset.sig === sig){
+      frag.appendChild(prev);
+      rows.delete(id);
+      continue;
+    }
+    const detail = prev && prev.querySelector(".ln-detail");
+    const loaded = !!(detail && detail.dataset.loaded === "1");
+    const open = loaded && detail.style.display !== "none";
+    const prevStatus = prev ? (prev.dataset.status || "") : "";
+    const holder = document.createElement("div");
+    holder.innerHTML = nestRow(n, jobs);
+    const fresh = holder.firstElementChild;
+    if (!fresh) continue;
+    if (loaded){
+      const slot = fresh.querySelector(".ln-detail");
+      if (slot) slot.replaceWith(detail);
+    }
+    fresh.dataset.sig = sig;
+    fresh.dataset.status = String(n.status || "");
+    fresh.onclick = () => toggleNestDetail(fresh);
+    frag.appendChild(fresh);
+    rows.delete(id);
+    if (open && prevStatus !== String(n.status || "")) reopen.push(fresh);
+  }
+  for (const row of rows.values()){
+    const detail = row.querySelector(".ln-detail");
+    if (detail && detail.dataset.loaded === "1" && detail.style.display !== "none")
+      frag.appendChild(row);
+  }
+  list.replaceChildren(frag);
+  for (const row of reopen) toggleNestDetail(row, true);
+}
+async function refreshNestList(jobs){
+  if (typeof NC !== "undefined" && NC.active) return;
+  const r = await fetch("/laser-nests?limit=50", {
+    headers: { "Authorization": "Bearer " + TOKEN }, cache: "no-store"
+  });
+  if (!r.ok) return;
+  const d = await r.json();
+  paintNestList(d.nests || [], jobs || []);
 }
 async function refreshTasks(){
   if (!ME || !TOKEN || TASKS.busy || document.hidden) return;
   TASKS.busy = true;
   try {
-    const r = await fetch("/jobs?active=1&limit=40", {
-      headers: { "Authorization": "Bearer " + TOKEN }, cache: "no-store"
-    });
+    const headers = { "Authorization": "Bearer " + TOKEN };
+    const r = await fetch("/jobs?active=1&limit=40", { headers, cache: "no-store" });
     if (!r.ok) return;
-    const d = await r.json();
-    paintTasks(d.jobs || []);
+    const active = ((await r.json()).jobs) || [];
+    paintTasks(active);
+    if (ROUTE.name === "dashboard") paintJobList("activejobs", active);
+    if (ROUTE.name === "jobs"){
+      const full = await fetch("/jobs?limit=100", { headers, cache: "no-store" });
+      if (full.ok){
+        const body = await full.json();
+        const jobs = body.jobs || [];
+        paintJobList("jobslist", jobs);
+        const count = $("jobscount");
+        if (count) count.textContent = jobsCountText(jobs.length);
+      }
+    }
+    if (ROUTE.name === "laser-nests") await refreshNestList(active);
   } catch(e) { /* the next poll tries again */ }
   finally { TASKS.busy = false; }
 }
@@ -4521,7 +4656,9 @@ async function viewDashboard(v){
         "<h2 class='sec'>My approvals</h2>" +
         apprMiniTable(home && home.my_approvals ? home.my_approvals : []) +
         "<h2 class='sec'>Active jobs</h2>" +
+        "<div id='activejobs'>" +
         jobsTable(home && home.active_jobs ? home.active_jobs : []) +
+        "</div>" +
         "<h2 class='sec'>Active collaborators</h2>" +
         "<div class='chips'>" + collabChips() + "</div>" +
         "<h2 class='sec'>Released manufacturing packages</h2>" +
@@ -6640,7 +6777,8 @@ const NEST_LEN_FIELDS = [["nd-width","width","Sheet width"],["nd-length","length
   ["nd-margin","margin","Sheet margin"],["nd-spx","spacingX","Part spacing (H)"],["nd-spy","spacingY","Part spacing (V)"]];
 function nestDefaultsBody(f){
   const body = { units: f.units, partUnit: f.partUnit, grainDirection: f.grainDirection,
-    nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels };
+    nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels,
+    nestInCutouts: !!f.nestInCutouts };
   const bad = [];
   for (const [, key, label] of NEST_LEN_FIELDS){
     const s = String(f[key] ?? "").trim();
@@ -6771,6 +6909,7 @@ async function viewSettings(v){
         nd.nestingCorner || "lower_left", Object.assign({ hint:"Default: Lower left." }, ro)) +
       "<div class='modal-field'><label><input id='nd-gull' type='checkbox' style='width:auto'" + (nd.guillotine?" checked":"") + (canEdit?"":" disabled") + "> Guillotine cut</label>" + setHint("nd-gull", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
+      "<div class='modal-field'><label><input id='nd-cutouts' type='checkbox' style='width:auto'" + (nd.nestInCutouts?" checked":"") + (canEdit?"":" disabled") + "> Nest in cut-outs</label>" + setHint("nd-cutouts", "Seat part copies inside open cut-outs of already-placed parts, so a run finishes on fewer sheets. Default: off.") + "</div>" +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='nd-save'>Save nesting defaults</button>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -6894,7 +7033,8 @@ async function viewSettings(v){
   if (ndSave) ndSave.onclick = async () => {
     const f = { units: $("nd-units").value, partUnit: $("nd-punit").value,
       grainDirection: $("nd-grain").value, nestingCorner: $("nd-corner").value,
-      guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked };
+      guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked,
+      nestInCutouts: $("nd-cutouts").checked };
     for (const [id, key] of NEST_LEN_FIELDS) f[key] = $(id).value;
     const { body, bad } = nestDefaultsBody(f);
     if (bad.length){
@@ -7344,7 +7484,7 @@ async function renderProjectTab(v){
   if (!box) return;
   if (ROUTE._ptab === "activity") await projectActivityTab(box);
   else if (ROUTE._ptab === "manufacturing") await projectMfgTab(box);
-  else if (ROUTE._ptab === "settings") projectSettingsTab(box);
+  else if (ROUTE._ptab === "settings") { projectSettingsTab(box); renderExternalIds(); }
   else await projectItemsTab(box);
 }
 // A tab strip of real buttons in a tablist; kbdKeys moves along it with the arrow keys.
@@ -7465,6 +7605,7 @@ async function projectSettingsTab(box){
       (p.archived_at ? archBadge(true) : "<span class='dim'>active</span>") + "</div>" +
     "</div>" +
     maSection +
+    "<div id='ext-ids-section' style='margin-top:var(--sp-3-5);border-top:1px solid var(--line);padding-top:var(--sp-3-5)'></div>" +
     "<div id='onshape-folder-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'><h2 class='sec'>Onshape folder sync</h2><p class='dim'>Loading…</p></div>" +
     "<div id='os-import-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
     "<h2 class='sec'>Import from Onshape (Dutchman)</h2>" +
@@ -7511,15 +7652,15 @@ async function projectSettingsTab(box){
       ((result.conflicts || []).length ? "<p>Conflicts:</p><ul>" + result.conflicts.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "") +
       ((result.errors || []).length ? "<p>Errors:</p><ul>" + result.errors.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "");
     $("os-folder-save").onclick = async () => {
-      try { await api("PUT", "/projects/" + pid + "/onshape-folder", {folder_id:$("os-folder-id").value.trim()}); await projectSettingsTab(box); }
+      try { await api("PUT", "/projects/" + pid + "/onshape-folder", {folder_id:$("os-folder-id").value.trim()}); await renderProjectTab(); }
       catch(e){ toast("Onshape folder: " + e.message, "err"); }
     };
     const run = $("os-folder-run");
     if (run) run.onclick = async () => {
-      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await projectSettingsTab(box); }
+      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await renderProjectTab(); }
       catch(e){ toast("Onshape sync: " + e.message, "err"); }
     };
-    if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") projectSettingsTab(box); }, 5000);
+    if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") renderProjectTab(); }, 5000);
     }
   } catch(e) { if (section.isConnected) section.textContent = "Onshape folder sync: " + e.message; }
   const osGo = $("os-import-go");
@@ -7567,7 +7708,7 @@ async function projectSettingsTab(box){
       }
       toast("Onshape import complete", "ok");
       ALLITEMS = []; ALLITEMS_AT = 0;
-      if (box.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") await projectSettingsTab(box);
+      if (box.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") await renderProjectTab();
     } catch(e) {
       status.textContent += "\nOnshape import failed: " + e.message +
         "\nYou can upload an exported STEP below to import the geometry instead.";
@@ -7577,6 +7718,158 @@ async function projectSettingsTab(box){
       if (osGo.isConnected) { osGo.disabled = false; osGo.textContent = "Import"; }
     }
   };
+}
+
+// A project's external IDs (its external_ids object from the API) as [system, id] pairs, by system.
+function externalIdRows(ids){
+  if (!ids || typeof ids !== "object" || Array.isArray(ids)) return [];
+  return Object.keys(ids).sort().map(s => [s, String(ids[s])]);
+}
+// The sorted unique system names that the projects of the array use. The add form offers them.
+function knownExternalSystems(projects){
+  const set = new Set();
+  for (const p of projects || []){
+    if (p && p.external_ids && typeof p.external_ids === "object")
+      for (const s of Object.keys(p.external_ids)) set.add(s);
+  }
+  return [...set].sort();
+}
+// The rule the server applies to a system name. The value is the name as the server stores it.
+function checkExternalSystem(raw){
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (!value) return { value, error: "Enter a system name." };
+  if (value.length > 40) return { value, error: "Use at most 40 characters." };
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(value))
+    return { value, error: "Use lowercase letters, digits, dots, hyphens or underscores. Start with a letter or a digit." };
+  return { value, error: "" };
+}
+// The rule the server applies to an external ID. Case is kept.
+function checkExternalId(raw){
+  const value = String(raw ?? "").trim();
+  if (!value) return { value, error: "Enter the ID." };
+  if ([...value].length > 200) return { value, error: "Use at most 200 characters." };
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return { value, error: "Remove the control characters." };
+  return { value, error: "" };
+}
+// The External IDs section of a project's settings: the table of IDs and, for editors, the add form.
+// Every value is escaped. A viewer gets no Remove button and no form.
+function externalIdsHtml(p, canEdit, systems){
+  const rows = externalIdRows(p && p.external_ids);
+  let html =
+    "<h2 class='sec' style='margin-bottom:6px'>External IDs</h2>" +
+    "<p class='dim' style='font-size:var(--fs-sm);margin:0 0 10px'>The IDs that outside systems, such as a CRM or an ERP, use for this project. An outside system can find this project by its ID through the API.</p>";
+  if (rows.length){
+    html += "<table><thead><tr><th>System</th><th>External ID</th>" + (canEdit ? "<th></th>" : "") + "</tr></thead><tbody>" +
+      rows.map(r => "<tr><td class='mono'>" + esc(r[0]) + "</td><td class='mono'>" + esc(r[1]) + "</td>" +
+        (canEdit ? "<td style='white-space:nowrap'><button type='button' class='small' data-ext-rm='" + esc(r[0]) +
+          "' aria-label='Remove the " + esc(r[0]) + " ID'>Remove</button></td>" : "") + "</tr>").join("") +
+      "</tbody></table>";
+  } else {
+    html += "<p class='dim'>" + (canEdit
+      ? "No external IDs yet. Add the ID that an outside system uses for this project."
+      : "No external IDs yet. An editor can add the ID that an outside system uses for this project.") + "</p>";
+  }
+  if (canEdit){
+    html += "<form id='ext-add' novalidate>" +
+      "<div class='modal-field'><label for='ext-system'>System</label>" +
+      "<input id='ext-system' list='ext-systems' autocomplete='off' placeholder='e.g. crm' aria-describedby='ext-system-msg'>" +
+      "<datalist id='ext-systems'>" + (systems || []).map(s => "<option value='" + esc(s) + "'></option>").join("") + "</datalist>" +
+      "<p id='ext-system-msg' class='errtext'></p></div>" +
+      "<div class='modal-field'><label for='ext-value'>External ID</label>" +
+      "<input id='ext-value' autocomplete='off' placeholder='e.g. 1042' aria-describedby='ext-value-msg'>" +
+      "<p id='ext-value-msg' class='errtext'></p></div>" +
+      "<p id='ext-replace-note' role='status' class='dim'></p>" +
+      "<button type='submit' id='ext-add-go'>Add external ID</button>" +
+      "</form>";
+  }
+  return html;
+}
+// Draw the External IDs section in the settings tab and wire it. projectSettingsTab writes the empty
+// section first, so this only fills it. Each change stores the project the server returns and draws again.
+function renderExternalIds(){
+  const box = $("ext-ids-section");
+  if (!box || !box.isConnected || ROUTE._ptab !== "settings") return;
+  const pid = ROUTE.pid;
+  const canEdit = isRole("editor");
+  box.innerHTML = externalIdsHtml(PMAP[pid] || {}, canEdit, knownExternalSystems(PROJECTS));
+  if (!canEdit) return;
+  const storeProject = proj => {
+    PMAP[proj.id] = proj;
+    const i = PROJECTS.findIndex(x => x.id === proj.id);
+    if (i >= 0) PROJECTS[i] = proj;
+  };
+  const idsNow = () => (PMAP[pid] && PMAP[pid].external_ids) || {};
+  const form = $("ext-add"), sys = $("ext-system"), val = $("ext-value");
+  const sysMsg = $("ext-system-msg"), valMsg = $("ext-value-msg");
+  const note = $("ext-replace-note"), go = $("ext-add-go");
+  const showErr = (input, msg, text) => {
+    msg.textContent = text || "";
+    if (text) input.setAttribute("aria-invalid", "true"); else input.removeAttribute("aria-invalid");
+  };
+  const syncNote = () => {
+    const ids = idsNow();
+    const s = checkExternalSystem(sys.value).value;
+    const has = !!s && Object.prototype.hasOwnProperty.call(ids, s);
+    note.textContent = has ? "This project has a " + s + " ID (" + ids[s] + "). Adding replaces it." : "";
+    go.textContent = has ? "Replace external ID" : "Add external ID";
+  };
+  // Check on blur, then keep a shown error up to date while the user types.
+  sys.onblur = () => { if (sys.value.trim()) showErr(sys, sysMsg, checkExternalSystem(sys.value).error); };
+  sys.oninput = () => {
+    syncNote();
+    if (sys.getAttribute("aria-invalid") === "true") showErr(sys, sysMsg, checkExternalSystem(sys.value).error);
+  };
+  val.onblur = () => { if (val.value.trim()) showErr(val, valMsg, checkExternalId(val.value).error); };
+  val.oninput = () => {
+    if (val.getAttribute("aria-invalid") === "true") showErr(val, valMsg, checkExternalId(val.value).error);
+  };
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const s = checkExternalSystem(sys.value), v = checkExternalId(val.value);
+    showErr(sys, sysMsg, s.error);
+    showErr(val, valMsg, v.error);
+    if (s.error || v.error){ (s.error ? sys : val).focus(); return; }
+    go.disabled = true; go.textContent = "Adding…";
+    try {
+      const res = await api("PUT", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s.value), { external_id: v.value });
+      storeProject(res.project);
+      renderExternalIds();
+      const again = $("ext-system"); if (again) again.focus();
+    } catch(e){
+      if (!form.isConnected) return;
+      go.disabled = false; syncNote();
+      if (e.status === 409){
+        showErr(val, valMsg, capFirst(e.message).replace(/\.?$/, ".") + " Remove it from that project first, or check the ID.");
+        val.focus();
+      } else if (e.status === 400 || e.status === 422){
+        const onSystem = /system/i.test(e.message);
+        showErr(onSystem ? sys : val, onSystem ? sysMsg : valMsg, capFirst(e.message).replace(/\.?$/, "."));
+        (onSystem ? sys : val).focus();
+      } else toast("External ID not saved: " + e.message, "err");
+    }
+  };
+  box.querySelectorAll("[data-ext-rm]").forEach(b => b.onclick = async () => {
+    const s = b.dataset.extRm;
+    const old = idsNow()[s];
+    b.disabled = true; b.textContent = "Removing…";
+    try {
+      const res = await api("DELETE", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s));
+      storeProject(res.project);
+      renderExternalIds();
+      const f = $("ext-system"); if (f) f.focus();
+      toast("Removed the " + s + " ID " + old, "ok", { action: { label: "Undo", run: async () => {
+        try {
+          const back = await api("PUT", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s), { external_id: old });
+          storeProject(back.project);
+          renderExternalIds();
+          const f2 = $("ext-system"); if (f2) f2.focus();
+        } catch(e){ toast("External ID not restored: " + e.message, "err"); }
+      } } });
+    } catch(e){
+      b.disabled = false; b.textContent = "Remove";
+      toast("External ID not removed: " + e.message, "err");
+    }
+  });
 }
 
 // A manual export stays a STEP source; linking it to Onshape never changes the

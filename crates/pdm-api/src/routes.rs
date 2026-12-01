@@ -21,6 +21,10 @@ use crate::state::AppState;
 pub struct CreateProjectReq {
     pub name: String,
     pub description: Option<String>,
+    /// The project's external IDs, by system name. A retry with an ID that already names a
+    /// project returns that project.
+    #[serde(default)]
+    pub external_ids: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +264,57 @@ async fn require_item_in_org(state: &AppState, org: Uuid, item_id: Uuid) -> Resu
         return Err(AppError(PdmError::NotFound(format!("item {item_id}"))));
     }
     Ok(())
+}
+
+/// The external IDs of a request, normalized, in system order. A system named twice (once the
+/// names are lowercased, so "CRM" and "crm" count as one) is refused, and so is a map of more
+/// IDs than a project can hold.
+fn normalize_external_ids(
+    map: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, AppError> {
+    if map.len() > pdm_core::MAX_EXTERNAL_IDS_PER_PROJECT {
+        return Err(AppError(PdmError::Validation(
+            "a project can have at most 20 external IDs".to_string(),
+        )));
+    }
+    let mut ids: Vec<(String, String)> = Vec::with_capacity(map.len());
+    for (system, external_id) in map {
+        let system = pdm_core::normalize_external_system(system)?;
+        let external_id = pdm_core::normalize_external_id(external_id)?;
+        if ids.iter().any(|(s, _)| *s == system) {
+            return Err(AppError(PdmError::Validation(format!(
+                "the system {system} is named twice"
+            ))));
+        }
+        ids.push((system, external_id));
+    }
+    Ok(ids)
+}
+
+/// A project as the API sends it: the stored fields plus `external_ids`, the project's IDs by
+/// system name (an empty object when it has none). `ids` may hold other projects' IDs too.
+fn project_json(
+    project: &pdm_core::Project,
+    ids: &[pdm_core::ProjectExternalId],
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(project).unwrap_or(serde_json::Value::Null);
+    let external_ids: serde_json::Map<String, serde_json::Value> = ids
+        .iter()
+        .filter(|id| id.project_id == project.id)
+        .map(|id| {
+            (
+                id.system.clone(),
+                serde_json::Value::String(id.external_id.clone()),
+            )
+        })
+        .collect();
+    if let serde_json::Value::Object(fields) = &mut value {
+        fields.insert(
+            "external_ids".to_string(),
+            serde_json::Value::Object(external_ids),
+        );
+    }
+    value
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────
@@ -1632,7 +1687,161 @@ pub async fn list_projects(
     let org = require_org(&authed);
     let projects =
         pdm_db::list_projects(&state.pool, org, include_archived_flag(q.include_archived)).await?;
+    let mut by_project: std::collections::HashMap<Uuid, Vec<pdm_core::ProjectExternalId>> =
+        std::collections::HashMap::new();
+    for id in pdm_db::list_org_external_ids(&state.pool, org).await? {
+        by_project.entry(id.project_id).or_default().push(id);
+    }
+    let no_ids: &[pdm_core::ProjectExternalId] = &[];
+    let projects: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| project_json(p, by_project.get(&p.id).map_or(no_ids, Vec::as_slice)))
+        .collect();
     Ok(serde_json::json!({ "projects": projects }).into())
+}
+
+/// GET /projects/{project_id}: one project of the caller's organization, with its external IDs.
+/// 404 for an unknown project or another organization's.
+pub async fn get_project_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// Query for `GET /projects/lookup`: the system and the ID that the system uses for the project.
+#[derive(Deserialize)]
+pub struct LookupProjectQuery {
+    pub system: Option<String>,
+    pub external_id: Option<String>,
+}
+
+/// GET /projects/lookup?system=&external_id= finds the project that an outside system knows by
+/// its ID. 400 when either value is missing or blank, 404 when no project of the organization has
+/// that ID.
+pub async fn lookup_project(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<LookupProjectQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (Some(system), Some(external_id)) = (
+        q.system.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        q.external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) else {
+        return Err(AppError(PdmError::BadRequest(
+            "system and external_id are required".to_string(),
+        )));
+    };
+    let system = pdm_core::normalize_external_system(system)?;
+    let external_id = pdm_core::normalize_external_id(external_id)?;
+    let project = pdm_db::find_project_by_external_id(&state.pool, org, &system, &external_id)
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::NotFound(format!(
+                "no project has the {system} ID {external_id}"
+            )))
+        })?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project.id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// Body for `PUT /projects/{project_id}/external-ids/{system}`.
+#[derive(Deserialize)]
+pub struct SetExternalIdReq {
+    pub external_id: String,
+}
+
+/// PUT /projects/{project_id}/external-ids/{system} sets the project's ID for an outside system,
+/// replacing the ID it had for that system. Editor role. 409 when another project of the
+/// organization already has the same system and ID.
+pub async fn set_external_id(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, system)): Path<(Uuid, String)>,
+    Json(body): Json<SetExternalIdReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let system = pdm_core::normalize_external_system(&system)?;
+    let external_id = pdm_core::normalize_external_id(&body.external_id)?;
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let previous = pdm_db::set_project_external_id(
+        &state.pool,
+        org,
+        project_id,
+        &system,
+        &external_id,
+        Some(user.id),
+    )
+    .await?;
+    if previous.as_deref() != Some(external_id.as_str()) {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "project.external_id_set",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({
+                "system": system,
+                "external_id": external_id,
+                "previous": previous,
+            })),
+        )
+        .await?;
+    }
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// DELETE /projects/{project_id}/external-ids/{system} removes the project's ID for an outside
+/// system. Editor role. 404 when the project has no ID for that system.
+pub async fn remove_external_id(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, system)): Path<(Uuid, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let system = pdm_core::normalize_external_system(&system)?;
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let removed = pdm_db::remove_project_external_id(&state.pool, org, project_id, &system).await?;
+    let Some(external_id) = removed else {
+        return Err(AppError(PdmError::NotFound(format!(
+            "this project has no {system} ID"
+        ))));
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "project.external_id_removed",
+        "project",
+        Some(project_id),
+        Some(serde_json::json!({
+            "system": system,
+            "external_id": external_id,
+        })),
+    )
+    .await?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
 /// GET /projects/item-counts: the item count of every project of the caller's
@@ -1834,7 +2043,8 @@ pub async fn update_project(
         Some(serde_json::json!({ "name": project.name })),
     )
     .await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
 /// PUT /projects/{project_id}/main-assembly — designate (or clear, with a
@@ -1868,20 +2078,170 @@ pub async fn set_main_assembly(
         })),
     )
     .await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
-/// POST /projects
+/// POST /projects creates a project. With `external_ids`, a retry with an ID that already names a
+/// project returns that project with `created: false` and changes nothing. Editor role.
 pub async fn create_project(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateProjectReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let desc = body.description.unwrap_or_default();
-    let project = pdm_db::create_project(&state.pool, org, &body.name, &desc).await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = match &body.external_ids {
+        Some(map) if !map.is_empty() => normalize_external_ids(map)?,
+        _ => Vec::new(),
+    };
+    let (project, created) = if ids.is_empty() {
+        (
+            pdm_db::create_project(&state.pool, org, &body.name, &desc).await?,
+            true,
+        )
+    } else {
+        pdm_db::create_project_with_external_ids(
+            &state.pool,
+            org,
+            &body.name,
+            &desc,
+            &ids,
+            Some(user.id),
+        )
+        .await?
+    };
+    if created {
+        let detail_ids: serde_json::Map<String, serde_json::Value> = ids
+            .iter()
+            .map(|(system, id)| (system.clone(), serde_json::Value::String(id.clone())))
+            .collect();
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "project.created",
+            "project",
+            Some(project.id),
+            Some(serde_json::json!({
+                "name": project.name,
+                "external_ids": detail_ids,
+            })),
+        )
+        .await?;
+    }
+    let project_ids = pdm_db::list_project_external_ids(&state.pool, org, project.id).await?;
+    Ok(serde_json::json!({
+        "project": project_json(&project, &project_ids),
+        "created": created,
+    })
+    .into())
+}
+
+/// Query for `GET /projects/{project_id}/jobs`.
+#[derive(Deserialize)]
+pub struct ProjectJobsQuery {
+    pub limit: Option<i64>,
+}
+
+/// GET /projects/{project_id}/releases lists the latest released revision of each item of the
+/// project. `?include_archived=true` adds archived items. 404 for another organization's project.
+pub async fn list_project_releases_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    if pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
+    }
+    let rows = pdm_db::list_project_releases(
+        &state.pool,
+        org,
+        project_id,
+        include_archived_flag(q.include_archived),
+    )
+    .await?;
+    let releases: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "item": {
+                    "id": r.item_id,
+                    "part_number": r.part_number,
+                    "description": r.description,
+                    "lifecycle_state": r.lifecycle_state,
+                    "archived_at": r.archived_at,
+                },
+                "revision": {
+                    "id": r.revision_id,
+                    "label": r.label,
+                    "released_at": r.released_at,
+                    "release_note": r.release_note,
+                    "released_by": r.released_by,
+                    "released_by_name": r.released_by_name,
+                },
+                "version": {
+                    "id": r.version_id,
+                    "seq": r.version_seq,
+                    "version": r.version,
+                    "revision": r.revision,
+                },
+                "file": {
+                    "filename": r.filename,
+                    "mime_type": r.mime_type,
+                    "size_bytes": r.size_bytes,
+                    "sha256": r.sha256,
+                },
+                "download_url": format!("/versions/{}/blob", r.version_id),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "releases": releases }).into())
+}
+
+/// GET /projects/{project_id}/jobs lists the production jobs, print jobs and laser nests of the
+/// project, newest first across kinds. `?limit=` caps each kind (default 200, clamped to 1 to
+/// 200). `counts` holds the number of jobs per kind and status. 404 for another organization's
+/// project.
+pub async fn list_project_jobs_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    Query(q): Query<ProjectJobsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let limit = q.limit.unwrap_or(200).clamp(1, 200);
+    if pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
+    }
+    let mut jobs = pdm_db::list_project_jobs(&state.pool, org, project_id, limit).await?;
+    jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let mut counts: serde_json::Map<String, serde_json::Value> =
+        ["production_job", "print_job", "laser_nest"]
+            .iter()
+            .map(|kind| (kind.to_string(), serde_json::json!({})))
+            .collect();
+    for (kind, status, n) in pdm_db::count_project_jobs(&state.pool, org, project_id).await? {
+        let by_kind = counts.entry(kind).or_insert_with(|| serde_json::json!({}));
+        if let serde_json::Value::Object(by_status) = by_kind {
+            by_status.insert(status, serde_json::json!(n));
+        }
+    }
+    Ok(serde_json::json!({ "jobs": jobs, "counts": counts, "limit": limit }).into())
 }
 
 // ── Items ───────────────────────────────────────────────────────────────
@@ -3065,12 +3425,15 @@ pub async fn search(
 
 // ── Audit ───────────────────────────────────────────────────────────────
 
-/// GET /audit?item=...&limit=...  (or ?since=<audit id>: what a live page missed)
+/// GET /audit?item=...&limit=...  (or ?since=<audit id>[&project=<project id>]: what a live page
+/// or an outside system missed)
 #[derive(Deserialize)]
 pub struct AuditQuery {
     pub item: Option<Uuid>,
     pub limit: Option<u32>,
     pub since: Option<i64>,
+    /// With `since` only: the rows of this project (the `project_id` in their detail).
+    pub project: Option<Uuid>,
 }
 
 pub async fn audit(
@@ -3080,15 +3443,27 @@ pub async fn audit(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     if let Some(since) = q.since {
-        // Oldest first, background jobs included; `last_id` is the cursor for the next call.
+        // Oldest first, background jobs included. `last_id` is read before the rows, so `next`
+        // never moves past a row that this query could see. `next` is the cursor for the
+        // next call: the last row when more rows wait, otherwise the newer of `last_id` and the
+        // last row. A filtered poll that finds no rows still moves on.
         let limit = q.limit.unwrap_or(100).clamp(1, 200);
-        let events = pdm_db::list_audit_since(&state.pool, org, since, limit).await?;
         let last_id = pdm_db::last_audit_id(&state.pool, org).await?;
+        let events = pdm_db::list_audit_since(&state.pool, org, since, limit, q.project).await?;
         let has_more = events.len() >= limit as usize;
-        return Ok(
-            serde_json::json!({ "events": events, "last_id": last_id, "has_more": has_more })
-                .into(),
-        );
+        let last_row = events.last().map(|ev| ev.id);
+        let next = if has_more {
+            last_row.unwrap_or(last_id)
+        } else {
+            last_row.map_or(last_id, |row| row.max(last_id))
+        };
+        return Ok(serde_json::json!({
+            "events": events,
+            "last_id": last_id,
+            "has_more": has_more,
+            "next": next,
+        })
+        .into());
     }
     let limit = q.limit.unwrap_or(50).min(200);
     let events = pdm_db::list_audit(&state.pool, org, q.item, limit).await?;
@@ -4662,7 +5037,7 @@ pub async fn create_production_job(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateProductionJobReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let j = pdm_db::create_production_job(
         &state.pool,
@@ -4670,6 +5045,17 @@ pub async fn create_production_job(
         body.nc_program_id,
         body.machine_id,
         body.operator.as_deref(),
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "production_job.created",
+        "production_job",
+        Some(j.id),
+        Some(serde_json::json!({ "status": j.status })),
     )
     .await?;
     Ok(serde_json::json!({ "production_job": j }).into())
@@ -4682,9 +5068,20 @@ pub async fn set_production_job_status(
     Path(id): Path<Uuid>,
     Json(body): Json<SetJobStatusReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "operator")?;
+    let user = require_role(&authed, "operator")?.clone();
     let org = require_org(&authed);
     let j = pdm_db::set_production_job_status(&state.pool, org, id, &body.status).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "production_job.status_changed",
+        "production_job",
+        Some(j.id),
+        Some(serde_json::json!({ "status": j.status })),
+    )
+    .await?;
     Ok(serde_json::json!({ "production_job": j }).into())
 }
 
@@ -4928,7 +5325,7 @@ pub async fn create_print_job(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreatePrintJobReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let p = pdm_db::create_print_job(
         &state.pool,
@@ -4945,6 +5342,17 @@ pub async fn create_print_job(
         body.machine_file_sha.as_deref(),
     )
     .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "print_job.created",
+        "print_job",
+        Some(p.id),
+        Some(serde_json::json!({ "status": p.status, "item_id": body.item_id })),
+    )
+    .await?;
     Ok(serde_json::json!({ "print_job": p }).into())
 }
 
@@ -4955,9 +5363,20 @@ pub async fn set_print_job_status(
     Path(id): Path<Uuid>,
     Json(body): Json<SetPrintJobStatusReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "operator")?;
+    let user = require_role(&authed, "operator")?.clone();
     let org = require_org(&authed);
     let p = pdm_db::set_print_job_status(&state.pool, org, id, &body.status).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "print_job.status_changed",
+        "print_job",
+        Some(p.id),
+        Some(serde_json::json!({ "status": p.status })),
+    )
+    .await?;
     Ok(serde_json::json!({ "print_job": p }).into())
 }
 
@@ -5637,29 +6056,43 @@ pub struct CreateLaserNestReq {
     /// The unit the user entered `stock_width_mm`, `stock_height_mm`,
     /// `edge_margin_mm` and `part_gap_mm` in: "mm" (default) or "in". All
     /// dimensions are stored internally in millimetres; "in" inputs are
-    /// converted (×25.4) at create time.
+    /// converted (×25.4) at create time. The org's nest defaults use the
+    /// org's own units, not this field.
     #[serde(default)]
     pub units: Option<String>,
-    pub stock_width_mm: f64,
-    pub stock_height_mm: f64,
+    /// Sheet width, in `units`. When omitted, the first sheet's width applies
+    /// if `sheets` is sent, then the org's nest default `width`.
+    #[serde(default)]
+    pub stock_width_mm: Option<f64>,
+    /// Sheet height, in `units`. When omitted, the first sheet's length
+    /// applies if `sheets` is sent, then the org's nest default `length`.
+    #[serde(default)]
+    pub stock_height_mm: Option<f64>,
     /// Sheet-size definitions to work through in order. When present and
     /// non-empty, these (converted to mm) replace the single stock size;
     /// `stock_width_mm`/`stock_height_mm` then record the primary sheet.
     #[serde(default)]
     pub sheets: Vec<SheetDefReq>,
+    /// Edge margin, in `units`. When omitted, the org's nest default
+    /// `margin` applies, then 10 mm.
     pub edge_margin_mm: Option<f64>,
     /// Uniform part spacing (legacy): used for both axes when the separate
-    /// `spacing_*_mm` values are absent.
+    /// `spacing_*_mm` values are absent. When omitted too, the org's
+    /// `spacingX` and `spacingY` apply, then 5 mm.
     pub part_gap_mm: Option<f64>,
-    /// Horizontal (x-axis) spacing between parts, in `units`.
+    /// Horizontal (x-axis) spacing between parts, in `units`. When omitted,
+    /// `part_gap_mm` applies, then the org's `spacingX`, then 5 mm.
     pub spacing_x_mm: Option<f64>,
-    /// Vertical (y-axis) spacing between parts, in `units`.
+    /// Vertical (y-axis) spacing between parts, in `units`. When omitted,
+    /// `part_gap_mm` applies, then the org's `spacingY`, then 5 mm.
     pub spacing_y_mm: Option<f64>,
-    /// Sheet grain direction: "along_length" | "along_width" | "any"
-    /// (default "along_length"). Drives per-part rotation restriction.
+    /// Sheet grain direction: "along_length" | "along_width" | "any". When
+    /// omitted, the org's nest default `grainDirection` applies, then
+    /// "along_length". Drives per-part rotation restriction.
     #[serde(default)]
     pub grain_direction: Option<String>,
-    /// Which corner the fill starts from (default "lower_left").
+    /// Which corner the fill starts from. When omitted, the org's nest
+    /// default `nestingCorner` applies, then "lower_left".
     #[serde(default)]
     pub nesting_corner: Option<String>,
     /// Nesting origin offset from the stock lower-left corner, in `units`
@@ -5671,12 +6104,14 @@ pub struct CreateLaserNestReq {
     /// Reference gap between sheets, in `units` (for the manifest/package).
     #[serde(default)]
     pub sheet_sheet_distance_mm: Option<f64>,
-    /// Request a guillotine-cuttable layout (preference).
+    /// Request a guillotine-cuttable layout (preference). When omitted, the
+    /// org's nest default `guillotine` applies, then false.
     #[serde(default)]
-    pub guillotine: bool,
-    /// Draw part labels on the sheet DXF + preview.
+    pub guillotine: Option<bool>,
+    /// Draw part labels on the sheet DXF + preview. When omitted, the org's
+    /// nest default `addPartLabels` applies, then false.
     #[serde(default)]
-    pub add_part_labels: bool,
+    pub add_part_labels: Option<bool>,
     /// Fill direction preference ("auto" default).
     #[serde(default)]
     pub fill_direction: Option<String>,
@@ -5689,9 +6124,14 @@ pub struct CreateLaserNestReq {
     /// Optimize part pairs (preference).
     #[serde(default)]
     pub optimized_pairs: bool,
+    /// Seat remaining copies in the cut-outs of already-placed parts, which
+    /// saves material (fewer sheets).
+    #[serde(default)]
+    pub nest_in_cutouts: bool,
     /// Source unit for part DXFs that declare no `$INSUNITS` and have no
     /// per-part override: "mm", "in", or "auto" (default — honour the file's
-    /// `$INSUNITS`, falling back to mm when the file is unitless).
+    /// `$INSUNITS`, falling back to mm when the file is unitless). When
+    /// omitted, the org's nest default `partUnit` applies, then "mm".
     #[serde(default)]
     pub default_part_unit: Option<String>,
     pub allowed_rotations: Option<Vec<f64>>,
@@ -5749,6 +6189,805 @@ fn stock_unit_factor(units: &Option<String>) -> f64 {
     {
         Some("in") | Some("inch") | Some("inches") | Some("imperial") => 25.4,
         _ => 1.0,
+    }
+}
+
+/// Where one nest margin or spacing value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueSource {
+    /// The create request sent the value.
+    Request,
+    /// The org's nest defaults supplied the value.
+    OrgNestDefaults,
+    /// Neither the request nor the org set it, so the server fallback applies.
+    ServerDefault,
+}
+
+impl ValueSource {
+    /// The name shown in the create answer.
+    fn label(self) -> &'static str {
+        match self {
+            ValueSource::Request => "request",
+            ValueSource::OrgNestDefaults => "org nest defaults",
+            ValueSource::ServerDefault => "server default",
+        }
+    }
+}
+
+/// The margin and spacing a new nest stores, in mm, with the source of each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedSpacing {
+    margin_mm: f64,
+    gap_x_mm: f64,
+    gap_y_mm: f64,
+    part_gap_mm: f64,
+    margin_from: ValueSource,
+    spacing_x_from: ValueSource,
+    spacing_y_from: ValueSource,
+}
+
+/// Picks the edge margin and the part spacing for a new nest. The request
+/// wins over the org's nest defaults, and the org's defaults win over the
+/// server fallbacks (10 mm margin, 5 mm spacing).
+///
+/// Order for spacing in X: the request's `spacing_x`, the request's legacy
+/// `part_gap`, the org's `spacingX`, then 5 mm. Spacing in Y uses the same
+/// order with `spacing_y` and `spacingY`. Request values are in
+/// `req_unit_factor` millimetres per unit. Org values are in the org's
+/// `units`, read with `stock_unit_factor`.
+///
+/// A value the org supplies must be finite and 0 or more. Only the values
+/// the choice uses are checked. An error names the org setting to fix.
+///
+/// The stored `part_gap` is the request's `part_gap` when it is given. It is
+/// 0 when both chosen spacings are 0, so the worker does not fall back to
+/// 5 mm. Otherwise it is 5 mm.
+fn resolve_nest_spacing(
+    req_margin: Option<f64>,
+    req_spacing_x: Option<f64>,
+    req_spacing_y: Option<f64>,
+    req_part_gap: Option<f64>,
+    req_unit_factor: f64,
+    org: Option<&pdm_core::NestDefaults>,
+) -> Result<ResolvedSpacing, String> {
+    let org_factor = stock_unit_factor(&org.and_then(|d| d.units.clone()));
+    let org_value = |get: fn(&pdm_core::NestDefaults) -> Option<f64>,
+                     name: &str|
+     -> Result<Option<f64>, String> {
+        match org.and_then(get) {
+            Some(v) if v.is_finite() && v >= 0.0 => Ok(Some(v * org_factor)),
+            Some(v) => Err(format!(
+                "the org's nest defaults have {name} {v}: fix it in Settings"
+            )),
+            None => Ok(None),
+        }
+    };
+
+    let (margin_mm, margin_from) = match req_margin {
+        Some(m) => (m * req_unit_factor, ValueSource::Request),
+        None => match org_value(|d| d.margin, "margin")? {
+            Some(m) => (m, ValueSource::OrgNestDefaults),
+            None => (10.0, ValueSource::ServerDefault),
+        },
+    };
+
+    let req_gap = req_part_gap.map(|g| g * req_unit_factor);
+    let (gap_x_mm, spacing_x_from) = match (req_spacing_x, req_gap) {
+        (Some(s), _) => (s * req_unit_factor, ValueSource::Request),
+        (None, Some(g)) => (g, ValueSource::Request),
+        (None, None) => match org_value(|d| d.spacing_x, "spacing X")? {
+            Some(s) => (s, ValueSource::OrgNestDefaults),
+            None => (5.0, ValueSource::ServerDefault),
+        },
+    };
+    let (gap_y_mm, spacing_y_from) = match (req_spacing_y, req_gap) {
+        (Some(s), _) => (s * req_unit_factor, ValueSource::Request),
+        (None, Some(g)) => (g, ValueSource::Request),
+        (None, None) => match org_value(|d| d.spacing_y, "spacing Y")? {
+            Some(s) => (s, ValueSource::OrgNestDefaults),
+            None => (5.0, ValueSource::ServerDefault),
+        },
+    };
+
+    let part_gap_mm = match req_gap {
+        Some(g) => g,
+        None if gap_x_mm == 0.0 && gap_y_mm == 0.0 => 0.0,
+        None => 5.0,
+    };
+
+    Ok(ResolvedSpacing {
+        margin_mm,
+        gap_x_mm,
+        gap_y_mm,
+        part_gap_mm,
+        margin_from,
+        spacing_x_from,
+        spacing_y_from,
+    })
+}
+
+/// The choices a laser-nest create request makes. A `None` leaves the choice
+/// to the org's nest defaults, then to the server default.
+#[derive(Debug, Default)]
+struct NestChoiceReq {
+    /// Millimetres per unit of the request's own lengths.
+    unit_factor: f64,
+    /// Sheet width and height, in the request's units.
+    stock_width: Option<f64>,
+    stock_height: Option<f64>,
+    /// The first `sheets` entry's width and length, in the request's units.
+    first_sheet: Option<(f64, f64)>,
+    margin: Option<f64>,
+    spacing_x: Option<f64>,
+    spacing_y: Option<f64>,
+    part_gap: Option<f64>,
+    grain: Option<String>,
+    corner: Option<String>,
+    guillotine: Option<bool>,
+    add_part_labels: Option<bool>,
+    part_unit: Option<String>,
+}
+
+/// Every value a new laser nest stores. Lengths are in mm. Each `*_from`
+/// field says where its value came from.
+#[derive(Debug)]
+struct ResolvedNest {
+    stock_width_mm: f64,
+    stock_height_mm: f64,
+    spacing: ResolvedSpacing,
+    grain: String,
+    corner: String,
+    guillotine: bool,
+    add_part_labels: bool,
+    part_unit: String,
+    sheet_width_from: ValueSource,
+    sheet_height_from: ValueSource,
+    grain_from: ValueSource,
+    corner_from: ValueSource,
+    guillotine_from: ValueSource,
+    labels_from: ValueSource,
+    part_unit_from: ValueSource,
+}
+
+impl ResolvedNest {
+    /// The `sources` object of the create answer. Its keys are fixed.
+    fn sources_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "margin": self.spacing.margin_from.label(),
+            "spacing_x": self.spacing.spacing_x_from.label(),
+            "spacing_y": self.spacing.spacing_y_from.label(),
+            "sheet_width": self.sheet_width_from.label(),
+            "sheet_height": self.sheet_height_from.label(),
+            "grain": self.grain_from.label(),
+            "corner": self.corner_from.label(),
+            "guillotine": self.guillotine_from.label(),
+            "labels": self.labels_from.label(),
+            "part_unit": self.part_unit_from.label(),
+        })
+    }
+}
+
+/// Drops a blank string, so a blank value counts as not set.
+fn set_text(v: Option<&str>) -> Option<&str> {
+    v.filter(|s| !s.trim().is_empty())
+}
+
+/// The request's value when it is set, else the org's value, else nothing.
+fn chosen<T>(req: Option<T>, org: Option<T>) -> (Option<T>, ValueSource) {
+    match (req, org) {
+        (Some(v), _) => (Some(v), ValueSource::Request),
+        (None, Some(v)) => (Some(v), ValueSource::OrgNestDefaults),
+        (None, None) => (None, ValueSource::ServerDefault),
+    }
+}
+
+/// Picks one sheet dimension in mm. The request wins. Then the first sheet
+/// applies, when `sheets` is sent. Then the org's size applies, and it must
+/// be above 0. A size with no source is an error.
+///
+/// `names` is (the request field, the org setting, the label in messages).
+fn sheet_dimension(
+    req_value: Option<f64>,
+    first_sheet: Option<f64>,
+    org_value: Option<f64>,
+    unit_factor: f64,
+    org_factor: f64,
+    names: (&str, &str, &str),
+) -> Result<(f64, ValueSource), String> {
+    let (field, setting, label) = names;
+    if let Some(v) = req_value.or(first_sheet) {
+        return Ok((v * unit_factor, ValueSource::Request));
+    }
+    match org_value {
+        Some(v) if v.is_finite() && v > 0.0 => Ok((v * org_factor, ValueSource::OrgNestDefaults)),
+        Some(v) => Err(format!(
+            "the org's nest defaults have {setting} {v}: fix it in Settings"
+        )),
+        None => Err(format!(
+            "no {label}: send {field}, or set the {setting} in the org's nest defaults in Settings"
+        )),
+    }
+}
+
+/// Picks every value a new laser nest stores. For each value the request
+/// wins, then the org's nest defaults, then the server default.
+///
+/// The org's lengths (sheet size, margin and spacing) are read in the org's
+/// own `units`. The request's lengths are read with `unit_factor`. A sheet
+/// size the request leaves out comes from the first sheet when `sheets` is
+/// sent, and that size counts as "request".
+///
+/// Blank text counts as not set. Presence decides the source, so an unknown
+/// grain, corner or part unit from the request still counts as "request",
+/// and it takes the fixed value as before.
+fn resolve_nest_choices(
+    req: &NestChoiceReq,
+    org: Option<&pdm_core::NestDefaults>,
+) -> Result<ResolvedNest, String> {
+    let spacing = resolve_nest_spacing(
+        req.margin,
+        req.spacing_x,
+        req.spacing_y,
+        req.part_gap,
+        req.unit_factor,
+        org,
+    )?;
+    let org_factor = stock_unit_factor(&org.and_then(|d| d.units.clone()));
+    let (stock_width_mm, sheet_width_from) = sheet_dimension(
+        req.stock_width,
+        req.first_sheet.map(|s| s.0),
+        org.and_then(|d| d.width),
+        req.unit_factor,
+        org_factor,
+        ("stock_width_mm", "width", "sheet width"),
+    )?;
+    let (stock_height_mm, sheet_height_from) = sheet_dimension(
+        req.stock_height,
+        req.first_sheet.map(|s| s.1),
+        org.and_then(|d| d.length),
+        req.unit_factor,
+        org_factor,
+        ("stock_height_mm", "length", "sheet height"),
+    )?;
+    let (grain_in, grain_from) = chosen(
+        set_text(req.grain.as_deref()),
+        set_text(org.and_then(|d| d.grain_direction.as_deref())),
+    );
+    let (corner_in, corner_from) = chosen(
+        set_text(req.corner.as_deref()),
+        set_text(org.and_then(|d| d.nesting_corner.as_deref())),
+    );
+    let (guillotine_in, guillotine_from) = chosen(req.guillotine, org.and_then(|d| d.guillotine));
+    let (labels_in, labels_from) = chosen(req.add_part_labels, org.and_then(|d| d.add_part_labels));
+    let (part_unit_in, part_unit_from) = chosen(
+        set_text(req.part_unit.as_deref()),
+        set_text(org.and_then(|d| d.part_unit.as_deref())),
+    );
+    Ok(ResolvedNest {
+        stock_width_mm,
+        stock_height_mm,
+        spacing,
+        grain: sheet_grain_value(&grain_in.map(str::to_string)),
+        corner: corner_value(&corner_in.map(str::to_string)),
+        guillotine: guillotine_in.unwrap_or(false),
+        add_part_labels: labels_in.unwrap_or(false),
+        part_unit: default_part_unit_of(&part_unit_in.map(str::to_string)),
+        sheet_width_from,
+        sheet_height_from,
+        grain_from,
+        corner_from,
+        guillotine_from,
+        labels_from,
+        part_unit_from,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod nest_spacing_tests {
+    use super::{ResolvedSpacing, ValueSource, resolve_nest_spacing};
+
+    fn org(set: impl FnOnce(&mut pdm_core::NestDefaults)) -> pdm_core::NestDefaults {
+        let mut d = pdm_core::NestDefaults::default();
+        set(&mut d);
+        d
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn request_values_win_over_org_values() {
+        let d = org(|d| {
+            d.margin = Some(8.0);
+            d.spacing_x = Some(6.0);
+            d.spacing_y = Some(7.0);
+        });
+        let r = resolve_nest_spacing(Some(3.0), Some(1.0), Some(2.0), None, 1.0, Some(&d)).unwrap();
+        assert!(close(r.margin_mm, 3.0));
+        assert!(close(r.gap_x_mm, 1.0));
+        assert!(close(r.gap_y_mm, 2.0));
+        assert!(close(r.part_gap_mm, 5.0));
+        assert_eq!(r.margin_from, ValueSource::Request);
+        assert_eq!(r.spacing_x_from, ValueSource::Request);
+        assert_eq!(r.spacing_y_from, ValueSource::Request);
+    }
+
+    #[test]
+    fn org_values_apply_in_millimetres() {
+        let d = org(|d| {
+            d.units = Some("mm".into());
+            d.margin = Some(4.0);
+            d.spacing_x = Some(1.5);
+            d.spacing_y = Some(2.5);
+        });
+        let r = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap();
+        assert!(close(r.margin_mm, 4.0));
+        assert!(close(r.gap_x_mm, 1.5));
+        assert!(close(r.gap_y_mm, 2.5));
+        assert!(close(r.part_gap_mm, 5.0));
+        assert_eq!(r.margin_from, ValueSource::OrgNestDefaults);
+        assert_eq!(r.spacing_x_from, ValueSource::OrgNestDefaults);
+        assert_eq!(r.spacing_y_from, ValueSource::OrgNestDefaults);
+    }
+
+    #[test]
+    fn org_values_apply_in_inches() {
+        let d = org(|d| {
+            d.units = Some("in".into());
+            d.margin = Some(0.5);
+            d.spacing_x = Some(0.1);
+            d.spacing_y = Some(0.2);
+        });
+        let r = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap();
+        assert!(close(r.margin_mm, 12.7));
+        assert!(close(r.gap_x_mm, 2.54));
+        assert!(close(r.gap_y_mm, 5.08));
+        assert!(close(r.part_gap_mm, 5.0));
+    }
+
+    #[test]
+    fn request_values_use_request_units() {
+        let r = resolve_nest_spacing(Some(0.4), Some(0.1), Some(0.2), None, 25.4, None).unwrap();
+        assert!(close(r.margin_mm, 10.16));
+        assert!(close(r.gap_x_mm, 2.54));
+        assert!(close(r.gap_y_mm, 5.08));
+        assert!(close(r.part_gap_mm, 5.0));
+    }
+
+    #[test]
+    fn legacy_part_gap_wins_over_org_spacing() {
+        let d = org(|d| {
+            d.spacing_x = Some(6.0);
+            d.spacing_y = Some(7.0);
+        });
+        let r = resolve_nest_spacing(None, None, None, Some(2.0), 1.0, Some(&d)).unwrap();
+        assert!(close(r.gap_x_mm, 2.0));
+        assert!(close(r.gap_y_mm, 2.0));
+        assert!(close(r.part_gap_mm, 2.0));
+        assert_eq!(r.spacing_x_from, ValueSource::Request);
+        assert_eq!(r.spacing_y_from, ValueSource::Request);
+        assert_eq!(r.margin_from, ValueSource::ServerDefault);
+
+        let inches = resolve_nest_spacing(None, None, None, Some(0.1), 25.4, None).unwrap();
+        assert!(close(inches.gap_x_mm, 2.54));
+        assert!(close(inches.part_gap_mm, 2.54));
+    }
+
+    #[test]
+    fn server_defaults_apply_when_nothing_is_set() {
+        let expected = ResolvedSpacing {
+            margin_mm: 10.0,
+            gap_x_mm: 5.0,
+            gap_y_mm: 5.0,
+            part_gap_mm: 5.0,
+            margin_from: ValueSource::ServerDefault,
+            spacing_x_from: ValueSource::ServerDefault,
+            spacing_y_from: ValueSource::ServerDefault,
+        };
+        let none = resolve_nest_spacing(None, None, None, None, 1.0, None).unwrap();
+        assert_eq!(none, expected);
+        let empty = pdm_core::NestDefaults::default();
+        let blank = resolve_nest_spacing(None, None, None, None, 1.0, Some(&empty)).unwrap();
+        assert_eq!(blank, expected);
+    }
+
+    #[test]
+    fn zero_chosen_spacing_stores_zero_part_gap() {
+        let r = resolve_nest_spacing(None, Some(0.0), Some(0.0), None, 1.0, None).unwrap();
+        assert!(close(r.gap_x_mm, 0.0));
+        assert!(close(r.gap_y_mm, 0.0));
+        assert!(close(r.part_gap_mm, 0.0));
+
+        let d = org(|d| {
+            d.spacing_x = Some(0.0);
+            d.spacing_y = Some(0.0);
+        });
+        let from_org = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap();
+        assert!(close(from_org.part_gap_mm, 0.0));
+        assert_eq!(from_org.spacing_x_from, ValueSource::OrgNestDefaults);
+    }
+
+    #[test]
+    fn one_nonzero_spacing_keeps_part_gap_at_five() {
+        let r = resolve_nest_spacing(None, Some(0.0), Some(2.0), None, 1.0, None).unwrap();
+        assert!(close(r.part_gap_mm, 5.0));
+    }
+
+    #[test]
+    fn org_zero_margin_is_valid() {
+        let d = org(|d| d.margin = Some(0.0));
+        let r = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap();
+        assert!(close(r.margin_mm, 0.0));
+        assert_eq!(r.margin_from, ValueSource::OrgNestDefaults);
+    }
+
+    #[test]
+    fn org_negative_value_is_refused_with_its_name() {
+        let d = org(|d| d.margin = Some(-1.0));
+        let msg = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap_err();
+        assert!(msg.contains("margin -1"), "message: {msg}");
+        assert!(msg.contains("fix it in Settings"), "message: {msg}");
+
+        let d = org(|d| d.spacing_x = Some(-2.0));
+        let msg = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap_err();
+        assert!(msg.contains("spacing X -2"), "message: {msg}");
+    }
+
+    #[test]
+    fn org_value_not_finite_is_refused() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let d = org(|d| d.spacing_y = Some(bad));
+            let msg = resolve_nest_spacing(None, None, None, None, 1.0, Some(&d)).unwrap_err();
+            assert!(msg.contains("spacing Y"), "message: {msg}");
+        }
+    }
+
+    #[test]
+    fn unused_org_value_is_not_checked() {
+        let d = org(|d| {
+            d.margin = Some(-1.0);
+            d.spacing_x = Some(-2.0);
+        });
+        let r = resolve_nest_spacing(Some(3.0), Some(1.0), None, None, 1.0, Some(&d)).unwrap();
+        assert!(close(r.margin_mm, 3.0));
+        assert!(close(r.gap_x_mm, 1.0));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod nest_choice_tests {
+    use super::{
+        CreateLaserNestReq, NestChoiceReq, ResolvedNest, ValueSource, resolve_nest_choices,
+    };
+
+    fn org(set: impl FnOnce(&mut pdm_core::NestDefaults)) -> pdm_core::NestDefaults {
+        let mut d = pdm_core::NestDefaults::default();
+        set(&mut d);
+        d
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    /// A request in mm that sends nothing but the unit.
+    fn bare() -> NestChoiceReq {
+        NestChoiceReq {
+            unit_factor: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// A request in mm with a sheet size and nothing else.
+    fn sized(width: f64, height: f64) -> NestChoiceReq {
+        NestChoiceReq {
+            stock_width: Some(width),
+            stock_height: Some(height),
+            ..bare()
+        }
+    }
+
+    /// The ten sources in the order of the `sources` object.
+    fn sources(n: &ResolvedNest) -> Vec<ValueSource> {
+        vec![
+            n.spacing.margin_from,
+            n.spacing.spacing_x_from,
+            n.spacing.spacing_y_from,
+            n.sheet_width_from,
+            n.sheet_height_from,
+            n.grain_from,
+            n.corner_from,
+            n.guillotine_from,
+            n.labels_from,
+            n.part_unit_from,
+        ]
+    }
+
+    #[test]
+    fn request_values_win_over_org_values() {
+        let d = org(|d| {
+            d.units = Some("in".into());
+            d.width = Some(96.0);
+            d.length = Some(48.0);
+            d.margin = Some(8.0);
+            d.spacing_x = Some(6.0);
+            d.spacing_y = Some(7.0);
+            d.grain_direction = Some("along_width".into());
+            d.nesting_corner = Some("upper_right".into());
+            d.guillotine = Some(true);
+            d.add_part_labels = Some(true);
+            d.part_unit = Some("in".into());
+        });
+        let r = NestChoiceReq {
+            margin: Some(3.0),
+            spacing_x: Some(1.0),
+            spacing_y: Some(2.0),
+            grain: Some("any".into()),
+            corner: Some("lower_right".into()),
+            guillotine: Some(false),
+            add_part_labels: Some(false),
+            part_unit: Some("mm".into()),
+            ..sized(300.0, 200.0)
+        };
+        let n = resolve_nest_choices(&r, Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 300.0));
+        assert!(close(n.stock_height_mm, 200.0));
+        assert!(close(n.spacing.margin_mm, 3.0));
+        assert!(close(n.spacing.gap_x_mm, 1.0));
+        assert!(close(n.spacing.gap_y_mm, 2.0));
+        assert_eq!(n.grain, "any");
+        assert_eq!(n.corner, "lower_right");
+        assert!(!n.guillotine);
+        assert!(!n.add_part_labels);
+        assert_eq!(n.part_unit, "mm");
+        assert_eq!(sources(&n), vec![ValueSource::Request; 10]);
+    }
+
+    #[test]
+    fn guillotine_false_in_request_wins_over_org_true() {
+        let d = org(|d| d.guillotine = Some(true));
+        let r = NestChoiceReq {
+            guillotine: Some(false),
+            ..sized(600.0, 400.0)
+        };
+        let n = resolve_nest_choices(&r, Some(&d)).unwrap();
+        assert!(!n.guillotine);
+        assert_eq!(n.guillotine_from, ValueSource::Request);
+
+        let n = resolve_nest_choices(&sized(600.0, 400.0), Some(&d)).unwrap();
+        assert!(n.guillotine);
+        assert_eq!(n.guillotine_from, ValueSource::OrgNestDefaults);
+    }
+
+    #[test]
+    fn org_defaults_apply_when_request_leaves_choices_out() {
+        let d = org(|d| {
+            d.units = Some("mm".into());
+            d.width = Some(1200.0);
+            d.length = Some(600.0);
+            d.margin = Some(4.0);
+            d.spacing_x = Some(1.5);
+            d.spacing_y = Some(2.5);
+            d.grain_direction = Some("along_width".into());
+            d.nesting_corner = Some("upper_left".into());
+            d.guillotine = Some(true);
+            d.add_part_labels = Some(true);
+            d.part_unit = Some("in".into());
+        });
+        let n = resolve_nest_choices(&bare(), Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 1200.0));
+        assert!(close(n.stock_height_mm, 600.0));
+        assert!(close(n.spacing.margin_mm, 4.0));
+        assert!(close(n.spacing.gap_x_mm, 1.5));
+        assert!(close(n.spacing.gap_y_mm, 2.5));
+        assert_eq!(n.grain, "along_width");
+        assert_eq!(n.corner, "upper_left");
+        assert!(n.guillotine);
+        assert!(n.add_part_labels);
+        assert_eq!(n.part_unit, "in");
+        assert_eq!(sources(&n), vec![ValueSource::OrgNestDefaults; 10]);
+    }
+
+    #[test]
+    fn server_defaults_apply_when_request_and_org_leave_choices_out() {
+        let n = resolve_nest_choices(&sized(600.0, 400.0), None).unwrap();
+        assert!(close(n.spacing.margin_mm, 10.0));
+        assert!(close(n.spacing.gap_x_mm, 5.0));
+        assert!(close(n.spacing.gap_y_mm, 5.0));
+        assert_eq!(n.grain, "along_length");
+        assert_eq!(n.corner, "lower_left");
+        assert!(!n.guillotine);
+        assert!(!n.add_part_labels);
+        assert_eq!(n.part_unit, "mm");
+        // The sheet size came from the request. The other values fell back.
+        assert_eq!(
+            sources(&n),
+            vec![
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+                ValueSource::Request,
+                ValueSource::Request,
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+                ValueSource::ServerDefault,
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_org_text_counts_as_unset() {
+        let d = org(|d| {
+            d.grain_direction = Some("  ".into());
+            d.nesting_corner = Some(String::new());
+            d.part_unit = Some(" ".into());
+        });
+        let n = resolve_nest_choices(&sized(600.0, 400.0), Some(&d)).unwrap();
+        assert_eq!(n.grain, "along_length");
+        assert_eq!(n.corner, "lower_left");
+        assert_eq!(n.part_unit, "mm");
+        assert_eq!(n.grain_from, ValueSource::ServerDefault);
+        assert_eq!(n.corner_from, ValueSource::ServerDefault);
+        assert_eq!(n.part_unit_from, ValueSource::ServerDefault);
+    }
+
+    #[test]
+    fn unknown_request_text_keeps_request_source() {
+        let r = NestChoiceReq {
+            grain: Some("sideways".into()),
+            ..sized(600.0, 400.0)
+        };
+        let n = resolve_nest_choices(&r, None).unwrap();
+        assert_eq!(n.grain, "along_length");
+        assert_eq!(n.grain_from, ValueSource::Request);
+    }
+
+    #[test]
+    fn org_sheet_size_in_inches_is_scaled() {
+        let d = org(|d| {
+            d.units = Some("in".into());
+            d.width = Some(96.0);
+            d.length = Some(48.0);
+        });
+        let n = resolve_nest_choices(&bare(), Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 2438.4));
+        assert!(close(n.stock_height_mm, 1219.2));
+        assert_eq!(n.sheet_width_from, ValueSource::OrgNestDefaults);
+        assert_eq!(n.sheet_height_from, ValueSource::OrgNestDefaults);
+
+        // The request's own lengths still use the request's units.
+        let n = resolve_nest_choices(&sized(100.0, 50.0), Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 100.0));
+        assert!(close(n.stock_height_mm, 50.0));
+    }
+
+    #[test]
+    fn first_sheet_fills_missing_stock_size() {
+        let d = org(|d| {
+            d.width = Some(1000.0);
+            d.length = Some(500.0);
+        });
+        let r = NestChoiceReq {
+            unit_factor: 25.4,
+            first_sheet: Some((48.0, 96.0)),
+            ..Default::default()
+        };
+        let n = resolve_nest_choices(&r, Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 1219.2));
+        assert!(close(n.stock_height_mm, 2438.4));
+        assert_eq!(n.sheet_width_from, ValueSource::Request);
+        assert_eq!(n.sheet_height_from, ValueSource::Request);
+
+        // A stock width from the request still wins over the first sheet.
+        let r = NestChoiceReq {
+            stock_width: Some(20.0),
+            ..r
+        };
+        let n = resolve_nest_choices(&r, Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 508.0));
+    }
+
+    #[test]
+    fn missing_sheet_size_without_org_size_is_refused() {
+        let msg = resolve_nest_choices(&bare(), None).unwrap_err();
+        assert!(msg.contains("no sheet width"), "message: {msg}");
+        assert!(msg.contains("stock_width_mm"), "message: {msg}");
+        assert!(msg.contains("Settings"), "message: {msg}");
+
+        let r = NestChoiceReq {
+            stock_width: Some(600.0),
+            ..bare()
+        };
+        let msg = resolve_nest_choices(&r, None).unwrap_err();
+        assert!(msg.contains("no sheet height"), "message: {msg}");
+        assert!(msg.contains("stock_height_mm"), "message: {msg}");
+        assert!(msg.contains("length"), "message: {msg}");
+    }
+
+    #[test]
+    fn org_sheet_size_must_be_finite_and_above_zero() {
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let d = org(|d| d.width = Some(bad));
+            let msg = resolve_nest_choices(&bare(), Some(&d)).unwrap_err();
+            assert!(msg.contains("have width"), "message: {msg}");
+            assert!(msg.contains("fix it in Settings"), "message: {msg}");
+
+            // The request sends the width, so only the height uses the org.
+            let d = org(|d| d.length = Some(bad));
+            let r = NestChoiceReq {
+                stock_width: Some(600.0),
+                ..bare()
+            };
+            let msg = resolve_nest_choices(&r, Some(&d)).unwrap_err();
+            assert!(msg.contains("have length"), "message: {msg}");
+            assert!(msg.contains("fix it in Settings"), "message: {msg}");
+        }
+    }
+
+    #[test]
+    fn unused_org_sheet_size_is_not_checked() {
+        let d = org(|d| {
+            d.width = Some(-5.0);
+            d.length = Some(f64::NAN);
+        });
+        let n = resolve_nest_choices(&sized(600.0, 400.0), Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 600.0));
+        assert!(close(n.stock_height_mm, 400.0));
+
+        // With `sheets` sent, the org's sizes are not used at all.
+        let r = NestChoiceReq {
+            first_sheet: Some((600.0, 400.0)),
+            ..bare()
+        };
+        let n = resolve_nest_choices(&r, Some(&d)).unwrap();
+        assert!(close(n.stock_width_mm, 600.0));
+        assert!(close(n.stock_height_mm, 400.0));
+    }
+
+    #[test]
+    fn sources_json_has_the_ten_keys() {
+        let n = resolve_nest_choices(&sized(600.0, 400.0), None).unwrap();
+        let j = n.sources_json();
+        let obj = j.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "corner",
+                "grain",
+                "guillotine",
+                "labels",
+                "margin",
+                "part_unit",
+                "sheet_height",
+                "sheet_width",
+                "spacing_x",
+                "spacing_y",
+            ]
+        );
+        assert_eq!(j["sheet_width"], "request");
+        assert_eq!(j["margin"], "server default");
+    }
+
+    #[test]
+    fn absent_choices_stay_none_in_the_request() {
+        let req: CreateLaserNestReq = serde_json::from_str(r#"{"name":"n"}"#).unwrap();
+        assert!(req.stock_width_mm.is_none());
+        assert!(req.stock_height_mm.is_none());
+        assert!(req.guillotine.is_none());
+        assert!(req.add_part_labels.is_none());
+
+        let req: CreateLaserNestReq =
+            serde_json::from_str(r#"{"name":"n","guillotine":false,"add_part_labels":true}"#)
+                .unwrap();
+        assert_eq!(req.guillotine, Some(false));
+        assert_eq!(req.add_part_labels, Some(true));
     }
 }
 
@@ -6023,27 +7262,8 @@ pub async fn create_laser_nest(
         return Err(AppError(PdmError::BadRequest("no parts".into())));
     }
     // Interpret the dimensional inputs in the user's chosen unit; store mm.
-    // Unspecified margin/spacing use physical mm defaults (10 mm / 5 mm).
     let um = stock_unit_factor(&body.units);
-    let stock_w = body.stock_width_mm * um;
-    let stock_h = body.stock_height_mm * um;
-    let margin = body.edge_margin_mm.map(|m| m * um).unwrap_or(10.0);
-    // Directional spacing: explicit per-axis values win; the legacy uniform
-    // part_gap applies to both; otherwise physical 5 mm.
-    let legacy_gap = body.part_gap_mm.map(|g| g * um);
-    let gap_x = body
-        .spacing_x_mm
-        .map(|g| g * um)
-        .or(legacy_gap)
-        .unwrap_or(5.0);
-    let gap_y = body
-        .spacing_y_mm
-        .map(|g| g * um)
-        .or(legacy_gap)
-        .unwrap_or(5.0);
-    let default_part_unit = default_part_unit_of(&body.default_part_unit);
-    let grain_direction = sheet_grain_value(&body.grain_direction);
-    let nesting_corner = corner_value(&body.nesting_corner);
+    let org_defaults = pdm_db::get_org_nest_defaults(&state.pool, org).await?;
     let origin_x = body.origin_x_mm.map(|v| v * um).unwrap_or(0.0);
     let origin_y = body.origin_y_mm.map(|v| v * um).unwrap_or(0.0);
     let sheet_sheet_distance = body.sheet_sheet_distance_mm.map(|v| v * um).unwrap_or(0.0);
@@ -6075,6 +7295,27 @@ pub async fn create_laser_nest(
             })
             .collect()
     };
+    // Each choice the request leaves out comes from the org's nest defaults,
+    // then from the server default. A sheet size with no source is refused.
+    let choices = NestChoiceReq {
+        unit_factor: um,
+        stock_width: body.stock_width_mm,
+        stock_height: body.stock_height_mm,
+        first_sheet: body.sheets.first().map(|s| (s.width_mm, s.length_mm)),
+        margin: body.edge_margin_mm,
+        spacing_x: body.spacing_x_mm,
+        spacing_y: body.spacing_y_mm,
+        part_gap: body.part_gap_mm,
+        grain: body.grain_direction.clone(),
+        corner: body.nesting_corner.clone(),
+        guillotine: body.guillotine,
+        add_part_labels: body.add_part_labels,
+        part_unit: body.default_part_unit.clone(),
+    };
+    let resolved_nest = resolve_nest_choices(&choices, org_defaults.as_ref())
+        .map_err(|msg| AppError(PdmError::Validation(msg)))?;
+    let spacing = resolved_nest.spacing;
+    let sources = resolved_nest.sources_json();
     let mut resolved: Vec<PartSource> = Vec::new();
     for p in &body.parts {
         resolved.push(resolve_part_source(&state, org, p).await?);
@@ -6106,27 +7347,28 @@ pub async fn create_laser_nest(
         machine_id: body.machine_id,
         material,
         thickness_mm: thickness,
-        stock_width_mm: stock_w,
-        stock_height_mm: stock_h,
-        edge_margin_mm: margin,
-        part_gap_mm: legacy_gap.unwrap_or(5.0),
-        spacing_x_mm: gap_x,
-        spacing_y_mm: gap_y,
-        grain_direction,
-        nesting_corner,
+        stock_width_mm: resolved_nest.stock_width_mm,
+        stock_height_mm: resolved_nest.stock_height_mm,
+        edge_margin_mm: spacing.margin_mm,
+        part_gap_mm: spacing.part_gap_mm,
+        spacing_x_mm: spacing.gap_x_mm,
+        spacing_y_mm: spacing.gap_y_mm,
+        grain_direction: resolved_nest.grain,
+        nesting_corner: resolved_nest.corner,
         origin_x_mm: origin_x,
         origin_y_mm: origin_y,
         sheet_sheet_distance_mm: sheet_sheet_distance,
-        guillotine: body.guillotine,
-        add_part_labels: body.add_part_labels,
+        guillotine: resolved_nest.guillotine,
+        add_part_labels: resolved_nest.add_part_labels,
         fill_direction,
         auto_sheet_origins: body.auto_sheet_origins,
         fill_all_sheets: body.fill_all_sheets,
         optimized_pairs: body.optimized_pairs,
+        nest_in_cutouts: body.nest_in_cutouts,
         sheet_defs,
         chord_tol_mm: pdm_nesting::part::DEFAULT_CHORD_TOL,
         join_tol_mm: pdm_nesting::part::DEFAULT_JOIN_TOL,
-        default_part_unit,
+        default_part_unit: resolved_nest.part_unit,
         // Empty = derive rotations from the grain settings.
         allowed_rotations: body.allowed_rotations.clone().unwrap_or_default(),
         time_budget_sec: 600,
@@ -6183,7 +7425,11 @@ pub async fn create_laser_nest(
     .await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "nest": nest, "job": job })),
+        Json(serde_json::json!({
+            "nest": nest,
+            "job": job,
+            "sources": sources,
+        })),
     )
         .into_response())
 }
@@ -6280,6 +7526,7 @@ pub async fn rerun_laser_nest(
         auto_sheet_origins: parent.auto_sheet_origins,
         fill_all_sheets: parent.fill_all_sheets,
         optimized_pairs: parent.optimized_pairs,
+        nest_in_cutouts: parent.nest_in_cutouts,
         sheet_defs: parent.sheet_defs.0.clone(),
         chord_tol_mm: parent.chord_tol_mm,
         join_tol_mm: parent.join_tol_mm,
@@ -6610,6 +7857,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/item-counts", get(list_project_item_counts))
+        .route("/projects/lookup", get(lookup_project))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),
@@ -6620,7 +7868,21 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/projects/{project_id}",
-            patch(update_project).delete(delete_project),
+            get(get_project_handler)
+                .patch(update_project)
+                .delete(delete_project),
+        )
+        .route(
+            "/projects/{project_id}/external-ids/{system}",
+            put(set_external_id).delete(remove_external_id),
+        )
+        .route(
+            "/projects/{project_id}/releases",
+            get(list_project_releases_handler),
+        )
+        .route(
+            "/projects/{project_id}/jobs",
+            get(list_project_jobs_handler),
         )
         .route("/projects/{project_id}/archive", patch(archive_project))
         .route("/projects/{project_id}/unarchive", patch(unarchive_project))
