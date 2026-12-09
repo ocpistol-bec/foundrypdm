@@ -103,15 +103,18 @@ test("a blank nest length says what the panel will use, in the unit shown", () =
 const SETTINGS_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEdits", "guardUnsavedEdits",
   "saveSection", "unsavedHTML", "setHint", "setInput", "setSelect", "secretHint", "nestDefaultsBody",
   "lengthToMm", "mmToText", "nestBlankHint", "fieldProblem", "prefixTable", "wirePrefixTable", "themePickerHTML",
-  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker"];
+  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed",
+  "mailSettingsRead", "mailCardHTML", "wireMail", "mailNeedsConnection", "mailOAuthStatus", "mailOAuthStatusHTML",
+  "mailOAuthHTML", "syncMailMode", "mailFormBody", "mailOrigin", "mailRefusedText", "takeMailFragment",
+  "mailConnectErrorText", "mailTakeSecret"];
 
-async function settingsHarness(){
+async function settingsHarness(mailGet, putError){
   const { $ } = stubDom();
   const calls = [], notes = [];
   let renders = 0;
   const v = stubEl("view");
   const ctx = loadFunctions(SETTINGS_FNS, {
-    $, ROUTE:{ name:"settings" }, TOOL:{}, window:{ addEventListener(){} }, document:{ querySelector: () => null },
+    $, ROUTE:{ name:"settings" }, TOOL:{}, ME: null, window:{ addEventListener(){} }, document:{ querySelector: () => null },
     location:{ origin:"http://pdm.test" }, localStorage:{ getItem: () => null },
     esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", currentTheme: () => "dark",
     THEMES: constValue("THEMES"), GPU_POLICIES: constValue("GPU_POLICIES"),
@@ -120,6 +123,8 @@ async function settingsHarness(){
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
     releaseApprovalCard(){}, // another Settings card, loaded on its own
     mountBrandingCard(){}, // the Branding card, tested on its own
+    keyRefusal: (refusals => e => !!e && refusals.includes(e.reason))(constValue("KEY_REFUSALS")),
+    MAIL_MODES: constValue("MAIL_MODES"), MAIL_NOTE: "", MAIL_ANSWER: null, // the mail card's modes and connect state
     fontPickerHTML: () => "", wireFontPicker(){}, // font settings (reading-font PR), tested on their own
     THEME_SWATCHES: constValue("THEME_SWATCHES"), // the theme cards read these from the stylesheet
     isHostAdmin: () => false, hostOnlyNote: () => "", // host-admin gating, tested on its own
@@ -128,13 +133,19 @@ async function settingsHarness(){
       if (method === "GET"){
         if (url.endsWith("part-number-prefixes")) return { prefixes: [{ category:"Bracket", prefix:"BR" }] };
         if (url.endsWith("gpu-policy")) return { gpu_policy:"auto" };
-        if (url.endsWith("/mail")) return { host:"", port:587, configured:false };
+        if (url.endsWith("/mail")) return mailGet || { host:"", port:587, configured:false };
         if (url.endsWith("/onshape")) return { configured:false };
         if (url === "/projects") return { projects: [] };
         if (url.endsWith("preview-style")) return { preview_style:"transparent" };
         if (url.endsWith("nest-defaults")) return { defaults: null };
       }
-      if (url === "/settings/mail") return Object.assign({ configured: !!body.host, password_set: !!body.password }, body);
+      if (url === "/settings/mail" && method === "PUT" && putError) throw putError;
+      if (url === "/settings/mail"){
+        // Like the server: no secret is returned, and a blank JMAP token keeps the stored one.
+        const { password, jmap_token, ...rest } = body;
+        const keptToken = jmap_token === "" ? !!(mailGet && mailGet.jmap_token_set) : !!jmap_token;
+        return Object.assign({ configured: !!body.host, password_set: !!password, jmap_token_set: keptToken }, rest);
+      }
       if (url === "/settings/onshape") return { configured:false, secret_set:false };
       return {};
     },
@@ -170,6 +181,116 @@ test("an invalid mail port is reported instead of being replaced with 587", asyn
   assert.equal(h.calls.filter(c => c.method === "PUT").length, 0);
   assert.equal(h.$("mail-port").attrs["aria-invalid"], "true");
   assert.match(h.$("mail-port-hint").textContent, /1 to 65535/, "the problem is said under the field");
+});
+
+test("the mail card starts on the saved mode and hides the other modes' fields", async () => {
+  const h = await settingsHarness({ host:"", port:587, configured:false, mode:"gmail_api",
+    from:"pdm@example.test", gmail:{ client_email:"pdm-mail@example-test.iam.gserviceaccount.com", client_id:"1234567890", key_file_set:true } });
+  assert.doesNotMatch(h.v.innerHTML, /id='mail-part-gmail' hidden/, "the saved mode's part is shown");
+  assert.match(h.v.innerHTML, /id='mail-part-smtp' hidden/);
+  assert.match(h.v.innerHTML, /id='mail-part-jmap' hidden/);
+  assert.match(h.v.innerHTML, /value='pdm-mail@example-test\.iam\.gserviceaccount\.com'/, "the client email is shown");
+  assert.match(h.v.innerHTML, /value='1234567890'/, "the client ID is shown");
+  assert.doesNotMatch(h.v.innerHTML, /PRIVATE KEY/);
+});
+
+test("switching the mail mode shows only that mode's fields", async () => {
+  const h = await settingsHarness();
+  const shown = () => ["mail-part-smtp", "mail-part-gmail", "mail-part-jmap"].filter(p => !h.$(p).hidden);
+  h.$("mail-mode").value = "gmail_api"; h.$("mail-mode").onchange();
+  assert.deepEqual(shown(), ["mail-part-gmail"]);
+  h.$("mail-mode").value = "jmap"; h.$("mail-mode").onchange();
+  assert.deepEqual(shown(), ["mail-part-jmap"]);
+  h.$("mail-mode").value = "smtp"; h.$("mail-mode").onchange();
+  assert.deepEqual(shown(), ["mail-part-smtp"]);
+});
+
+test("the mail PUT sends the mode and the JMAP fields, and the token field is cleared", async () => {
+  const h = await settingsHarness();
+  h.$("mail-mode").value = "jmap";
+  h.$("mail-from").value = "pdm@example.test";
+  h.$("mail-jmap-url").value = "https://jmap.example.test/.well-known/jmap";
+  h.$("mail-jmap-token").value = "tok-123";
+  await h.$("mail-save").onclick(); await flush();
+  const put = h.calls.find(c => c.url === "/settings/mail" && c.method === "PUT").body;
+  assert.equal(put.mode, "jmap");
+  assert.equal(put.jmap_session_url, "https://jmap.example.test/.well-known/jmap");
+  assert.equal(put.jmap_token, "tok-123");
+  assert.equal(h.$("mail-jmap-token").value, "", "the typed token is not kept on the page");
+  assert.equal(h.$("mail-jmap-token-hint").textContent, "Set. Leave blank to keep the current one.");
+});
+
+test("a blank JMAP token is sent blank, so the stored token is kept", async () => {
+  const h = await settingsHarness({ host:"", port:587, configured:false, mode:"jmap",
+    jmap_session_url:"https://jmap.example.test/.well-known/jmap", jmap_token_set:true });
+  assert.match(h.v.innerHTML, /Set\. Leave blank to keep the current one\./, "the stored token is reported");
+  h.$("mail-mode").value = "jmap";
+  h.$("mail-jmap-token").value = "";
+  await h.$("mail-save").onclick(); await flush();
+  const put = h.calls.find(c => c.url === "/settings/mail" && c.method === "PUT").body;
+  assert.equal(put.jmap_token, "", "a blank token is sent as blank, not as a new token");
+  assert.equal(h.$("mail-jmap-token-hint").textContent, "Set. Leave blank to keep the current one.");
+});
+
+// ── Mail card: the settings key and sealed secrets ──────────────────────
+
+const MAIL_READY = { secrets_key:"ready", secrets_plain:false, password_state:"sealed", jmap_token_state:"none" };
+const KEY_BROKEN_TEXT = "The settings key file is missing or not valid. Restore it, then restart the server.";
+function mailWarning(mail){
+  return loadFunctions(["mailWarning"], {}).mailWarning(mail);
+}
+function mailWarnText(markup){
+  const m = /<div class='banner' id='mail-warn'[^>]*><span[^>]*>([^<]*)<\/span>/.exec(markup);
+  return m ? m[1] : "";
+}
+
+test("the mail warning names a broken settings key before anything else", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"broken", secrets_plain:true, password_state:"unreadable" }), KEY_BROKEN_TEXT);
+});
+
+test("the mail warning says secrets are stored without encryption when no key is set", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"not_set", secrets_plain:true }),
+    "Secrets are stored without encryption. Set PDM_SETTINGS_KEY_FILE to seal them.");
+});
+
+test("the mail warning names a saved secret that cannot be opened when no key is set", () => {
+  assert.match(mailWarning({ ...MAIL_READY, secrets_key:"not_set", password_state:"unreadable" }),
+    /cannot be opened, because no settings key is set/);
+});
+
+test("the mail warning is empty when no key is set and no secret is in plain text", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"not_set", secrets_plain:false }), "");
+});
+
+test("the mail warning names a saved secret that does not open with a ready key", () => {
+  const expected = "A saved password or token does not open with this settings key. Restore the old key file and restart the server, or enter the password or token again.";
+  assert.equal(mailWarning({ ...MAIL_READY, password_state:"unreadable" }), expected);
+  assert.equal(mailWarning({ ...MAIL_READY, jmap_token_state:"unreadable" }), expected);
+  assert.equal(mailWarning({ ...MAIL_READY, password_state:"sealed", jmap_token_state:"sealed" }), "", "nothing to warn about");
+});
+
+test("the mail card shows the key warning from the saved settings", async () => {
+  const h = await settingsHarness({ host:"", port:587, configured:false, ...MAIL_READY, secrets_key:"broken" });
+  assert.equal(mailWarnText(h.v.innerHTML), KEY_BROKEN_TEXT);
+});
+
+test("a save refused for the settings key says so under the form and makes no toast", async () => {
+  const message = "The settings key file is missing or not valid. Restore it, then restart the server.";
+  const refused = Object.assign(new Error("conflict: " + message), { status: 409, reason: "settings_key_broken", detail: message });
+  const h = await settingsHarness(undefined, refused);
+  h.$("mail-from").value = "pdm@example.test";
+  await h.$("mail-save").onclick(); await flush();
+  assert.equal(h.$("mail-err").textContent, message);
+  assert.deepEqual(h.notes, [], "a key refusal also raised a toast");
+});
+
+test("an API error keeps the server's reason beside its message", () => {
+  const c = loadFunctions(["apiErrorText"], { bytes: n => String(n) });
+  const body = { error: { code:"conflict", reason:"settings_secret_unreadable",
+    message:"conflict: The saved mail secret does not open with this settings key." } };
+  const info = c.apiErrorText(409, body);
+  assert.equal(info.reason, "settings_secret_unreadable");
+  assert.equal(info.detail, "The saved mail secret does not open with this settings key.");
 });
 
 test("a failed section save keeps the button usable and says what was not saved", async () => {
@@ -240,7 +361,7 @@ test("reset password shows the new password after it is set", async () => {
   const { $ } = stubDom();
   const dialogs = [], posted = [];
   $("rp-new").value = "Kq7mP2xR9wTz";
-  const c = loadFunctions(["resetPassword", "secretFieldHTML", "wireSecretField", "copyText"], {
+  const c = loadFunctions(["pwMin", "resetPassword", "secretFieldHTML", "wireSecretField", "copyText"], {ME: null,
     $, esc: s => String(s), genPassword: () => "Kq7mP2xR9wTz", toast(){},
     openModal: async (title, fields, submit, extra) => {
       dialogs.push({ title, fields, submit, extra });
@@ -258,8 +379,8 @@ test("reset password shows the new password after it is set", async () => {
 
 function inviteHarness(apiImpl, users){
   const dialogs = [], notes = [], resets = [];
-  const c = loadFunctions(["roleOptions", "inviteUser", "findUserByEmail", "inviteMailFailed"], {
-    USERS: users || [], esc: s => String(s), render(){}, toast: m => notes.push(m), resetPassword: async u => resets.push(u.id),
+  const c = loadFunctions(["roleOptions", "inviteUser", "findUserByEmail", "inviteMailFailed", "userPasswordAllowed"], {
+    USERS: users || [], SSO_ON: false, esc: s => String(s), render(){}, toast: m => notes.push(m), resetPassword: async u => resets.push(u.id),
     api: apiImpl,
     openModal: async (title, fields, submit, extra) => {
       dialogs.push({ title, submit, extra });
@@ -269,7 +390,7 @@ function inviteHarness(apiImpl, users){
   return { c, dialogs, notes, resets };
 }
 
-test("a failed invite that created the account says so and offers a password reset", async () => {
+test("a failed invite that created the account says so and names the next step: a new link", async () => {
   const made = { id:"u9", email:"new@example.test" };
   const h = inviteHarness(async (m, url) => {
     if (url === "/users/invite") throw new Error("user created but the invite email failed: smtp refused");
@@ -279,7 +400,8 @@ test("a failed invite that created the account says so and offers a password res
   assert.equal(h.dialogs.length, 2);
   assert.match(h.dialogs[1].extra, /was added/);
   assert.match(h.dialogs[1].extra, /smtp refused/);
-  assert.deepEqual([...h.resets], ["u9"]);
+  assert.match(h.dialogs[1].extra, /send a new link from Administration/);
+  assert.deepEqual([...h.resets], [], "no temporary password is set for the account");
 });
 
 test("a failed invite that created nothing keeps the invite dialog open with the error", async () => {
@@ -301,7 +423,7 @@ test("a failed invite that created nothing keeps the invite dialog open with the
 test("Invite user is disabled with a reason when no mail server is set up", async () => {
   const { $ } = stubDom();
   const v = stubEl("view");
-  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked"], {
+  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML"], {
     $, v, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},
@@ -309,7 +431,7 @@ test("Invite user is disabled with a reason when no mail server is set up", asyn
   await c.viewAdmin(v);
   assert.match(v.innerHTML, /id='invbtn' disabled/);
   assert.match(v.innerHTML, /needs a mail server/);
-  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked"], {
+  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML"], {
     $, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},

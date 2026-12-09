@@ -29,6 +29,25 @@ the headless `solvecraft-cli`. Identity is `Document.doc_id` (a stable UUID), no
 - **Thumbnails:** the CAD app renders a preview of the open design and uploads it to
   `PUT /versions/{id}/thumbnail` on check-in (the PDM-only server can't render CAD itself).
 
+## Working copy, check-in and release
+
+Open the item's checked-in design into an editor-local working copy. The desktop client uses its
+local downloads workspace and keeps the item identity and base version in its association metadata.
+In the portal's SolidCraft editor, **Save local copy** downloads the current design to the browser's
+downloads folder. Save to a private location on the workstation. Other users opening the same item
+receive the latest checked-in version, and local saves create no vault history.
+
+**Check in** publishes the working copy against its base version. Each successful check-in adds
+one recoverable version to the item's history. If the head has changed since the working copy was
+opened, keep the local file and inspect the new head before retrying.
+
+**Release revision** pins the selected checked-in design to a label. With release approval enabled,
+the label becomes downloadable when the request is approved. The Revisions tab downloads the
+original design bytes through the item's `revisions/<label>/blob` path. This is the logical item
+folder on the current local or S3 blob backend. The planned mounted-folder layout can project the
+same mapping: the shared design at the item root follows the checked-in head, and
+`revisions/<label>/` holds the pinned version. The editor's working file stays outside the mount.
+
 ## Phase 2 — deepen native integration (next)
 - **`pdm.*` engine commands** in `crates/engine/src/cmd/pdm.rs` (on top of `solvecraft-pdm-client` +
   `Document.doc_id`): connect, browse, open, save-version, list-versions, checkout/checkin, presence.
@@ -44,7 +63,7 @@ SolidCraft design; see who else has it open; save a new version; get notified of
 inspect history; resolve a concurrent-save conflict without losing work. (Simultaneous editing of the
 *same feature* is a later milestone.) Deliver automated tests + a manual two-client procedure.
 
-## API compatibility negotiation (needed)
-Add a `GET /capabilities` (or extend `/version`) that reports the PDM API version + feature flags so the
-CAD can adapt (graceful degradation, like today's 404-tolerant `/me/settings`). The CAD already degrades
-gracefully on missing endpoints.
+## API compatibility negotiation (available)
+`GET /capabilities` is public. It reports `api` (the PDM API version), `version` and `features` (the optional
+features the server has now, such as `events_stream`). The CAD reads `features` and keeps its old behavior for a
+missing feature. The CAD already degrades gracefully on missing endpoints.

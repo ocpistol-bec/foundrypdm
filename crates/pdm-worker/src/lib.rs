@@ -39,10 +39,12 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pdm_core::{Job, PdmError};
 use sqlx::PgPool;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -216,6 +218,131 @@ fn limited_command(program: &str, cores: u32) -> tokio::process::Command {
     cmd
 }
 
+/// A running job's end request. The API sets `jobs.cancel_requested`; a
+/// watchdog task polls the row and feeds this, so a job that was ended stops
+/// at its next process run (the child is killed) instead of running on.
+struct Cancel {
+    rx: watch::Receiver<bool>,
+    /// The same flag, for the blocking nest solver, which cannot await the
+    /// channel.
+    flag: Arc<AtomicBool>,
+}
+
+impl Cancel {
+    /// Watchdog: poll the job row for `cancel_requested` until it is set. Stops
+    /// when the job leaves `running` (the worker settled it first) or the row
+    /// is gone; transient poll errors are retried.
+    fn start_watchdog(
+        pool: &PgPool,
+        job_id: Uuid,
+        tx: watch::Sender<bool>,
+        flag: &Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pool = pool.clone();
+        let flag = flag.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                match sqlx::query_scalar::<_, bool>(
+                    "SELECT cancel_requested FROM jobs WHERE id = $1 AND status = 'running'",
+                )
+                .bind(job_id)
+                .fetch_optional(&pool)
+                .await
+                {
+                    Ok(Some(true)) => {
+                        flag.store(true, Ordering::Relaxed);
+                        let _ = tx.send(true);
+                        break;
+                    }
+                    Ok(Some(false)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        debug!(job = %job_id, error = %e, "cancel poll failed; retrying");
+                    }
+                }
+            }
+        })
+    }
+
+    /// True once an end request was made for this job.
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) || *self.rx.borrow()
+    }
+
+    /// Resolves once an end request is in (or the watchdog went away).
+    async fn wait(&mut self) {
+        loop {
+            if *self.rx.borrow() {
+                return;
+            }
+            if self.rx.changed().await.is_err() {
+                // The watchdog went away: the value it last sent may still be
+                // true, so check once more.
+                if *self.rx.borrow() {
+                    return;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// The outcome of a cancellable process run: the child's output, or the
+/// wall-clock budget elapsed (the child was killed). `Err(PdmError::Cancelled)`
+/// when the job was ended (the child was killed too).
+#[derive(Debug)]
+enum ProcessRun {
+    Output(std::process::Output),
+    TimedOut,
+}
+
+/// Which side of the race in [`run_process`] won.
+enum Winner {
+    /// The child exited; its output (an IO error means it could not be read).
+    Output(std::io::Result<std::process::Output>),
+    /// The wall-clock budget elapsed; the child still runs and is killed next.
+    TimedOut,
+    /// The job was ended; the child still runs and is killed next.
+    Cancelled,
+}
+
+/// Spawn the command and await it, racing its exit against the job's end
+/// request and, when given, a wall-clock budget. Every task process goes
+/// through here so an ended job releases its CPU at the next process boundary.
+/// The command must keep `kill_on_drop(true)`: when the race ends on the
+/// budget or end side, the wait future drops its child and the kill follows.
+async fn run_process(
+    cmd: &mut tokio::process::Command,
+    budget: Option<Duration>,
+    cancel: &mut Cancel,
+) -> Result<ProcessRun, PdmError> {
+    let child = cmd
+        .spawn()
+        .map_err(|e| PdmError::Internal(format!("starting the task process: {e}")))?;
+    let winner = if let Some(budget) = budget {
+        tokio::select! {
+            r = child.wait_with_output() => Winner::Output(r),
+            _ = tokio::time::sleep(budget) => Winner::TimedOut,
+            _ = cancel.wait() => Winner::Cancelled,
+        }
+    } else {
+        tokio::select! {
+            r = child.wait_with_output() => Winner::Output(r),
+            _ = cancel.wait() => Winner::Cancelled,
+        }
+    };
+    match winner {
+        Winner::Output(r) => {
+            Ok(ProcessRun::Output(r.map_err(|e| {
+                PdmError::Internal(format!("running the task process: {e}"))
+            })?))
+        }
+        Winner::TimedOut => Ok(ProcessRun::TimedOut),
+        Winner::Cancelled => Err(PdmError::Cancelled),
+    }
+}
+
 /// What a successfully executed job wants persisted on the version.
 #[derive(Debug)]
 enum Outcome {
@@ -234,33 +361,37 @@ async fn run_job_kind(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<Outcome, PdmError> {
+    if cancel.is_set() {
+        return Err(PdmError::Cancelled);
+    }
     match job.kind.as_str() {
         "design.analyze" => Ok(Outcome::Measurements(
-            analyze_design(pool, store, cfg, job).await?,
+            analyze_design(pool, store, cfg, job, cancel).await?,
         )),
-        "preview.render" => match render_preview(pool, store, cfg, job).await? {
+        "preview.render" => match render_preview(pool, store, cfg, job, cancel).await? {
             Some((sha256, size_bytes)) => Ok(Outcome::Thumbnail { sha256, size_bytes }),
             None => Ok(Outcome::Done),
         },
-        "cad.convert" => match convert_cad(pool, store, cfg, job).await? {
+        "cad.convert" => match convert_cad(pool, store, cfg, job, cancel).await? {
             Some((sha256, size_bytes)) => Ok(Outcome::DerivedStep { sha256, size_bytes }),
             None => Ok(Outcome::Done),
         },
         "cad.solidcraft" => {
-            convert_to_solidcraft(pool, store, cfg, job).await?;
+            convert_to_solidcraft(pool, store, cfg, job, cancel).await?;
             Ok(Outcome::Done)
         }
         "sheet.flat-pattern" => {
-            generate_flat_pattern(pool, store, cfg, job).await?;
+            generate_flat_pattern(pool, store, cfg, job, cancel).await?;
             Ok(Outcome::Done)
         }
         "onshape.import" => {
-            onshape_import(pool, store, cfg, job).await?;
+            onshape_import(pool, store, cfg, job, cancel).await?;
             Ok(Outcome::Done)
         }
         "laser.nest" => {
-            run_laser_nest(pool, store, cfg, job).await?;
+            run_laser_nest(pool, store, cfg, job, cancel).await?;
             Ok(Outcome::Done)
         }
         other => {
@@ -315,7 +446,19 @@ async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job:
     record_job_event(pool, job, "job.started", serde_json::json!({})).await;
     let (note, pct) = job_stage(&job.kind);
     let _ = pdm_db::set_job_progress(pool, job.id, pct, note).await;
-    let result = match run_job_kind(pool, store, cfg, job).await {
+    // The watchdog polls for an end request on this job while it runs; the
+    // process runs race against it and kill their child when it arrives.
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let watchdog = Cancel::start_watchdog(pool, job.id, cancel_tx, &cancel_flag);
+    let mut cancel = Cancel {
+        rx: cancel_rx,
+        flag: cancel_flag,
+    };
+    let outcome = run_job_kind(pool, store, cfg, job, &mut cancel).await;
+    watchdog.abort();
+    let ended = matches!(&outcome, Err(PdmError::Cancelled));
+    let result: Result<(), PdmError> = match outcome {
         Ok(Outcome::Measurements(m)) => persist_measurements(pool, job, m).await,
         Ok(Outcome::Thumbnail { sha256, size_bytes }) => {
             persist_thumbnail(pool, job, &sha256, size_bytes).await
@@ -326,6 +469,10 @@ async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job:
         Ok(Outcome::Done) => Ok(()),
         Err(e) => Err(e),
     };
+    if ended {
+        settle_cancelled(pool, job).await;
+        return;
+    }
     let (ok, err) = match result {
         Ok(()) => (true, String::new()),
         Err(e) => (false, e.to_string()),
@@ -380,6 +527,39 @@ async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job:
         )
         .await;
     }
+}
+
+/// Settle a job the org ended: mark it `cancelled`, clear what a cancelled
+/// SolidCraft conversion recorded, settle an ended nest, and record the event
+/// last, so a page that refetches on it sees the new status.
+async fn settle_cancelled(pool: &PgPool, job: &Job) {
+    let settled = match pdm_db::finalize_cancelled_job(pool, job.id).await {
+        Ok(settled) => settled,
+        Err(e) => {
+            warn!(job = %job.id, error = %e, "settling the ended job failed");
+            return;
+        }
+    };
+    if !settled {
+        // The job left `running` between the end request and the kill: its real
+        // outcome stands, and its normal event already fired.
+        warn!(job = %job.id, "end request settled after the job finished");
+        return;
+    }
+    if job.kind == "cad.solidcraft"
+        && let Some(version_id) = version_id_from_job(job)
+    {
+        let _ = sqlx::query("UPDATE file_versions SET derived_solidcraft_error = '' WHERE id = $1 AND derived_solidcraft_job_id = $2")
+            .bind(version_id).bind(job.id).execute(pool).await;
+    }
+    // An ended nest settles to `cancelled`, not `failed`.
+    if job.kind == "laser.nest"
+        && let Some(nest_id) = nest_id_from_job(job)
+    {
+        let _ = pdm_db::set_laser_nest_status(pool, job.org_id, nest_id, "cancelled", None).await;
+    }
+    info!(job = %job.id, kind = %job.kind, "job ended");
+    record_job_event(pool, job, "job.cancelled", serde_json::json!({})).await;
 }
 
 fn version_id_from_job(job: &Job) -> Option<Uuid> {
@@ -517,6 +697,7 @@ async fn analyze_design(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<serde_json::Value, PdmError> {
     let version_id = job
         .payload
@@ -573,12 +754,14 @@ async fn analyze_design(
     let tmp = std::env::temp_dir().join(format!("pdm-job-{}.{ext}", job.id));
     std::fs::write(&tmp, &data).map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let out = limited_command(cli, cfg.cpu_cores)
-        .arg("eval")
-        .arg(&tmp)
-        .output()
-        .await
-        .map_err(|e| PdmError::Internal(e.to_string()))?;
+    let mut eval = limited_command(cli, cfg.cpu_cores);
+    eval.arg("eval").arg(&tmp).kill_on_drop(true);
+    let out = match run_process(&mut eval, None, cancel).await? {
+        ProcessRun::Output(out) => out,
+        ProcessRun::TimedOut => {
+            return Err(PdmError::Internal("solvecraft-cli eval timed out".into()));
+        }
+    };
     let _ = std::fs::remove_file(&tmp);
 
     if !out.status.success() {
@@ -594,11 +777,18 @@ async fn analyze_design(
 /// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
 /// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
 /// store the result on the item's sheet-metal spec.
+/// Whether router layers apply to one job: on when the process sets
+/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest defaults.
+fn router_layers_on(env: bool, org: Option<&pdm_core::NestDefaults>) -> bool {
+    env || org.and_then(|d| d.router_layers) == Some(true)
+}
+
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let version_id = version_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing version_id".into()))?;
@@ -612,6 +802,8 @@ async fn generate_flat_pattern(
     let source = pdm_db::version_source(pool, job.org_id, version_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
+    let org_defaults = pdm_db::get_org_nest_defaults(pool, job.org_id).await?;
+    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
     let file = committed_file(pool, job).await?;
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -665,14 +857,18 @@ async fn generate_flat_pattern(
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let cmd = limited_command(cli, cfg.cpu_cores)
-        .arg("run")
+    let mut run = limited_command(cli, cfg.cpu_cores);
+    run.arg("run")
         .arg(&script)
         .arg("--in")
         .arg(&design)
-        .output()
-        .await
-        .map_err(|e| PdmError::Internal(e.to_string()))?;
+        .kill_on_drop(true);
+    let cmd = match run_process(&mut run, None, cancel).await? {
+        ProcessRun::Output(cmd) => cmd,
+        ProcessRun::TimedOut => {
+            return Err(PdmError::Internal("solidcraft-cli run timed out".into()));
+        }
+    };
     if !cmd.status.success() {
         let stderr = String::from_utf8_lossy(&cmd.stderr);
         return Err(PdmError::Internal(format!(
@@ -688,7 +884,7 @@ async fn generate_flat_pattern(
     }
     // Router layers from the model: OUTLINE, THROUGH (cut-outs) and DEPTH_<mm>
     // (pockets open on the top face, as deep as the model has them).
-    let dxf = if cfg.router_layers {
+    let dxf = if router_layers {
         let text = String::from_utf8(dxf)
             .map_err(|e| PdmError::Internal(format!("flat pattern DXF is not UTF-8: {e}")))?;
         pdm_nesting::cnc_layers::relayer_solidcraft_flat(&text)
@@ -714,7 +910,7 @@ async fn generate_flat_pattern(
         &sha,
         size_i64,
         "generated",
-        if cfg.router_layers {
+        if router_layers {
             "solidcraft-cli sheet.export_dxf, router layers"
         } else {
             "solidcraft-cli sheet.export_dxf"
@@ -735,6 +931,7 @@ async fn run_laser_nest(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let nest_id = job
         .payload
@@ -746,6 +943,8 @@ async fn run_laser_nest(
     let nest = pdm_db::get_laser_nest(pool, nest_id, org)
         .await?
         .ok_or_else(|| PdmError::NotFound("laser nest".into()))?;
+    let org_defaults = pdm_db::get_org_nest_defaults(pool, org).await?;
+    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
     if matches!(nest.status.as_str(), "completed" | "cancelled") {
         debug!(nest = %nest_id, "laser.nest skipped: already {}", nest.status);
         return Ok(());
@@ -761,7 +960,7 @@ async fn run_laser_nest(
     let mut geom_parts: Vec<pdm_nesting::part::Part> = Vec::new();
     let mut lines: Vec<pdm_nesting::batch::NestLine> = Vec::new();
     let mut item_by_index: Vec<(Uuid, Uuid)> = Vec::new();
-    let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     for row in &part_rows {
         let blob = pdm_db::get_blob_by_sha(pool, org, &row.dxf_sha)
             .await?
@@ -781,33 +980,103 @@ async fn run_laser_nest(
         let dxf = pdm_nesting::dxf::parse(&text)
             .map_err(|e| PdmError::Validation(format!("{}: {e}", row.part_number)))?;
         let prims = pdm_nesting::dxf::to_mm(&dxf, &row.unit, &nest.default_part_unit);
-        // Resolve layers: "auto" follows flat-pattern conventions (CUT/OUTLINE
-        // -> cut, BEND_*/mark/etch -> marking); otherwise the explicit layer.
-        let (cut_layers, mark_layers) = if row
-            .layer_cut
-            .eq_ignore_ascii_case(pdm_nesting::part::LAYER_CUT_AUTO)
-        {
-            pdm_nesting::part::auto_layers(&dxf, &row.layers_mark.0)
-        } else {
-            (vec![row.layer_cut.clone()], row.layers_mark.0.clone())
+        // Resolve what each layer of this flat pattern does on this nest.
+        // The part line's layer-roles plan is authoritative for the layers it
+        // names — a blind layer's depth comes from the plan, not its name, and
+        // a named DEPTH_ layer the plan calls "cut" is cut. Layers the plan
+        // does not name fall back to the name-based detection. Without a plan:
+        // "auto" follows flat-pattern conventions, or the single explicit cut
+        // layer and its name-based blinds.
+        let plan = row
+            .layer_roles
+            .as_ref()
+            .map(|j| j.0.as_slice())
+            .filter(|p| !p.is_empty());
+        let (cut_layers, mark_layers, blind_layers) = match plan {
+            Some(roles) => {
+                let mut cut: Vec<String> = Vec::new();
+                let mut mark: Vec<String> = Vec::new();
+                let mut blind: Vec<String> = Vec::new();
+                for r in roles {
+                    match r.role.as_str() {
+                        pdm_core::NestLayerRole::ROLE_CUT => cut.push(r.layer.clone()),
+                        // A blind contour is still a cut contour (its edges
+                        // shape the part); the blindness only keeps material
+                        // under it and bars a mirrored placement.
+                        pdm_core::NestLayerRole::ROLE_BLIND => {
+                            cut.push(r.layer.clone());
+                            blind.push(r.layer.clone());
+                        }
+                        pdm_core::NestLayerRole::ROLE_MARK => mark.push(r.layer.clone()),
+                        // "ignore" (and anything odd): not nested.
+                        _ => {}
+                    }
+                }
+                // Layers the plan does not name fall back to the detection.
+                let named: std::collections::HashSet<String> = roles
+                    .iter()
+                    .map(|r| r.layer.to_ascii_lowercase())
+                    .collect();
+                let (auto_cut, auto_mark) = pdm_nesting::part::auto_layers(&dxf, &[]);
+                cut.extend(
+                    auto_cut
+                        .into_iter()
+                        .filter(|l| !named.contains(&l.to_ascii_lowercase())),
+                );
+                mark.extend(
+                    auto_mark
+                        .into_iter()
+                        .filter(|l| !named.contains(&l.to_ascii_lowercase())),
+                );
+                (cut, mark, blind)
+            }
+            None if row
+                .layer_cut
+                .eq_ignore_ascii_case(pdm_nesting::part::LAYER_CUT_AUTO) =>
+            {
+                let (c, m) = pdm_nesting::part::auto_layers(&dxf, &row.layers_mark.0);
+                (c, m, Vec::new())
+            }
+            None => (
+                vec![row.layer_cut.clone()],
+                row.layers_mark.0.clone(),
+                Vec::new(),
+            ),
         };
+        let has_plan = plan.is_some();
         resolved_layers.push((
             row.part_number.clone(),
             cut_layers.clone(),
             mark_layers.clone(),
+            blind_layers.clone(),
         ));
-        let assemble = if cfg.router_layers {
-            pdm_nesting::part::assemble_keeping_layers
+        let mut assembled = if has_plan {
+            pdm_nesting::part::assemble_with_blind(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                &blind_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+                router_layers,
+            )
+        } else if router_layers {
+            pdm_nesting::part::assemble_keeping_layers(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+            )
         } else {
-            pdm_nesting::part::assemble
-        };
-        let mut assembled = assemble(
-            &prims,
-            &cut_layers,
-            &mark_layers,
-            nest.chord_tol_mm,
-            nest.join_tol_mm,
-        )
+            pdm_nesting::part::assemble(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+            )
+        }
         .map_err(|e| PdmError::Validation(format!("{}: {:?}", row.part_number, e)))?;
         if assembled.parts.len() != 1 {
             return Err(PdmError::Validation(format!(
@@ -816,9 +1085,16 @@ async fn run_laser_nest(
                 assembled.parts.len()
             )));
         }
-        // With router layers, a part with blind features (DEPTH_<mm>) is machined
-        // from its top face: a mirrored copy would put its pockets in the bottom face.
-        let blind = cfg.router_layers && assembled.parts[0].has_blind_features();
+        // With router layers, a part with blind features (pockets) is machined
+        // from its top face: a mirrored copy would put its pockets in the bottom
+        // face. The part line's plan, when it has one, decides which layers are
+        // blind; otherwise the DEPTH_<mm> names do.
+        let blind = router_layers
+            && if has_plan {
+                assembled.parts[0].has_blind_features_in(&blind_layers)
+            } else {
+                assembled.parts[0].has_blind_features()
+            };
         if blind && row.mirror {
             return Err(PdmError::Validation(format!(
                 "{}: has blind features (pockets) machined from the top face, so it cannot be \
@@ -909,6 +1185,9 @@ async fn run_laser_nest(
         cfg.cpu_cores.min(detected).max(1)
     };
     let cpu_cores = cfg.cpu_cores;
+    if cancel.is_set() {
+        return Err(PdmError::Cancelled);
+    }
     let _ = pdm_db::set_job_progress(pool, job.id, 40, "Solving layout").await;
     // Sheet-size definitions to work through in order. Legacy nests (no defs)
     // use the single stock size.
@@ -926,6 +1205,9 @@ async fn run_laser_nest(
     let solve_parts = parts.clone();
     let base_cfg = ncfg.clone();
     let solve_bin = bin.clone();
+    // The end flag, so the blocking solver can stop between sheet sizes and
+    // kill its sparrow process mid-solve.
+    let solve_cancel = cancel.flag.clone();
     let solve = tokio::task::spawn_blocking(move || {
         let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity.max(1)).collect();
         // (sheet, its stock width/length) — sheets may come from different
@@ -934,6 +1216,11 @@ async fn run_laser_nest(
         for def in &solve_defs {
             if remaining.iter().all(|&q| q == 0) {
                 break;
+            }
+            if solve_cancel.load(Ordering::Relaxed) {
+                return Err(pdm_nesting::batch::BatchError::Solver(
+                    pdm_nesting::solver::SolverError::Ended,
+                ));
             }
             let mut def_cfg = base_cfg.clone();
             def_cfg.stock_width = def.width_mm;
@@ -945,6 +1232,8 @@ async fn run_laser_nest(
                 .map(|q| q.max(0) as u32)
                 .unwrap_or(base_cfg.max_sheets);
             def_cfg.max_sheets = cap.max(1).min(base_cfg.max_sheets.max(1));
+            // Keep fulfilled lines at zero quantity so placement and host indices
+            // still match the geometry, demand counters, and export metadata.
             let def_lines: Vec<pdm_nesting::batch::NestLine> = solve_lines0
                 .iter()
                 .enumerate()
@@ -953,11 +1242,7 @@ async fn run_laser_nest(
                     l.quantity = remaining[i];
                     l
                 })
-                .filter(|l| l.quantity > 0)
                 .collect();
-            if def_lines.is_empty() {
-                continue;
-            }
             let oracle = |inst: &pdm_nesting::solver::SolverInstance| {
                 run_sparrow_blocking(
                     &solve_bin,
@@ -966,6 +1251,7 @@ async fn run_laser_nest(
                     base_cfg.attempt_limit_sec,
                     workers,
                     cpu_cores,
+                    &solve_cancel,
                 )
             };
             let dims = (def.width_mm, def.length_mm);
@@ -979,7 +1265,16 @@ async fn run_laser_nest(
             };
             match pdm_nesting::batch::run_batch(&def_lines, &solve_parts, &def_cfg, oracle) {
                 Ok(sheets) => take(sheets),
-                Err(pdm_nesting::batch::BatchError::Partial { placed, .. }) => take(placed),
+                Err(pdm_nesting::batch::BatchError::Partial { placed, .. }) => {
+                    // A killed sparrow reads as a partial solve: stop when the
+                    // nest was ended instead of trying the next size.
+                    if solve_cancel.load(Ordering::Relaxed) {
+                        return Err(pdm_nesting::batch::BatchError::Solver(
+                            pdm_nesting::solver::SolverError::Ended,
+                        ));
+                    }
+                    take(placed)
+                }
                 // A part that does not fit this size may fit a later, larger
                 // definition — skip this one.
                 Err(pdm_nesting::batch::BatchError::OversizedPart(_)) => {}
@@ -998,8 +1293,11 @@ async fn run_laser_nest(
         Ok(all_sheets)
     })
     .await
-    .map_err(|e| PdmError::Internal(format!("nest spawn_blocking: {e}")))?
-    .map_err(|e| PdmError::Internal(e.to_string()))?;
+    .map_err(|e| PdmError::Internal(format!("nest spawn_blocking: {e}")))?;
+    if cancel.is_set() {
+        return Err(PdmError::Cancelled);
+    }
+    let solve = solve.map_err(|e| PdmError::Internal(e.to_string()))?;
     let _ = pdm_db::set_job_progress(pool, job.id, 75, "Writing sheets").await;
 
     // Per-line labels (part_index = line order = part_rows order).
@@ -1105,7 +1403,8 @@ async fn put_bytes(
 }
 
 /// Run the pinned sparrow binary on one instance, synchronously (called inside
-/// `spawn_blocking`). Returns the parsed solution.
+/// `spawn_blocking`). Returns the parsed solution; `SolverError::Ended` when
+/// the nest was ended mid-solve (the process was killed).
 fn run_sparrow_blocking(
     bin: &str,
     inst: &pdm_nesting::solver::SolverInstance,
@@ -1113,8 +1412,10 @@ fn run_sparrow_blocking(
     attempt_limit: u32,
     workers: u32,
     cpu_cores: u32,
+    cancel: &AtomicBool,
 ) -> Result<pdm_nesting::solver::SolverSolution, pdm_nesting::solver::SolverError> {
     use pdm_nesting::solver::SolverError;
+    use std::process::Stdio;
     let work = tempfile::TempDir::new().map_err(|e| SolverError::Malformed(e.to_string()))?;
     std::fs::create_dir_all(work.path().join("output"))
         .map_err(|e| SolverError::Malformed(e.to_string()))?;
@@ -1133,11 +1434,35 @@ fn run_sparrow_blocking(
         cmd.arg("--workers").arg(workers.to_string());
     }
     cmd.current_dir(work.path());
-    let out = cmd
-        .output()
+    // stderr goes to a file, so a killed solve never leaves the child blocked
+    // on a full pipe; stdout is unused.
+    let stderr_path = work.path().join("sparrow.err");
+    let stderr_file =
+        std::fs::File::create(&stderr_path).map_err(|e| SolverError::Malformed(e.to_string()))?;
+    cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
+    let mut child = cmd
+        .spawn()
         .map_err(|e| SolverError::Malformed(format!("spawn sparrow: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    // Poll the exit status while the nest's end request is watched, so a solve
+    // that is running can be killed promptly.
+    let status = loop {
+        match child
+            .try_wait()
+            .map_err(|e| SolverError::Malformed(format!("wait sparrow: {e}")))?
+        {
+            Some(status) => break status,
+            None => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SolverError::Ended);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
+    if !status.success() {
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
         let line = stderr
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -1187,7 +1512,7 @@ async fn stale_versions(
 fn nest_manifest(
     nest: &pdm_core::LaserNest,
     part_rows: &[pdm_core::LaserNestPart],
-    resolved_layers: &[(String, Vec<String>, Vec<String>)],
+    resolved_layers: &[(String, Vec<String>, Vec<String>, Vec<String>)],
     sheet_rows: &[pdm_core::LaserNestSheet],
     solve: &[(pdm_nesting::batch::BatchSheet, (f64, f64))],
     seed: Option<i64>,
@@ -1229,10 +1554,10 @@ fn nest_manifest(
             "engine_build": nest.engine_build,
         },
         "parts": part_rows.iter().enumerate().map(|(i, p)| {
-            let (rl_cut, rl_mark) = resolved_layers
+            let (rl_cut, rl_mark, rl_blind) = resolved_layers
                 .get(i)
-                .map(|(_, c, m)| (c.clone(), m.clone()))
-                .unwrap_or_else(|| (vec![p.layer_cut.clone()], p.layers_mark.0.clone()));
+                .map(|(_, c, m, b)| (c.clone(), m.clone(), b.clone()))
+                .unwrap_or_else(|| (vec![p.layer_cut.clone()], p.layers_mark.0.clone(), Vec::new()));
             serde_json::json!({
                 "item_id": p.item_id,
                 "file_version_id": p.file_version_id,
@@ -1242,8 +1567,10 @@ fn nest_manifest(
                 "quantity": p.quantity,
                 "layer_cut": p.layer_cut,
                 "layers_mark": p.layers_mark,
+                "layer_roles": p.layer_roles,
                 "resolved_cut_layers": rl_cut,
                 "resolved_mark_layers": rl_mark,
+                "resolved_blind_layers": rl_blind,
                 "unit": p.unit,
                 "mirror": p.mirror,
                 "allow_mirror": p.allow_mirror,
@@ -1287,10 +1614,12 @@ fn nest_manifest(
 /// A CLI failure. `Fatal`: the CLI ran and refused the file (or wrote nothing) —
 /// the version records the reason and the preview stops there. `Transient`:
 /// the CLI could not be run at all; the job's normal retry applies.
+/// `Cancelled`: the job was ended and the CLI was killed; no retry.
 #[derive(Debug)]
 enum CliFailure {
     Fatal(String),
     Transient(String),
+    Cancelled,
 }
 
 /// The CLI's error line, capped: what a version's `thumbnail_error` shows.
@@ -1330,16 +1659,23 @@ async fn cli_snapshot(
     gpu_policy: &str,
     style: &str,
     cpu_cores: u32,
+    cancel: &mut Cancel,
 ) -> Result<Vec<u8>, CliFailure> {
-    match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, style, false, cpu_cores).await {
+    match cli_snapshot_attempt(
+        cli, in_path, out_png, gpu_policy, style, false, cpu_cores, cancel,
+    )
+    .await
+    {
         Err(CliFailure::Fatal(message))
-            if style != "viewport"
+            if style == "transparent"
                 && message.contains(
                     "product image exceeds its triangle/appearance/polyline admission cap",
                 ) =>
         {
-            match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, "viewport", true, cpu_cores)
-                .await
+            match cli_snapshot_attempt(
+                cli, in_path, out_png, gpu_policy, "viewport", true, cpu_cores, cancel,
+            )
+            .await
             {
                 Ok(png) => Ok(png),
                 Err(CliFailure::Fatal(fallback)) => Err(CliFailure::Fatal(format!(
@@ -1352,6 +1688,7 @@ async fn cli_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one per CLI flag the two preview backends take
 async fn cli_snapshot_attempt(
     cli: &str,
     in_path: &std::path::Path,
@@ -1360,14 +1697,19 @@ async fn cli_snapshot_attempt(
     style: &str,
     coarse: bool,
     cpu_cores: u32,
+    cancel: &mut Cancel,
 ) -> Result<Vec<u8>, CliFailure> {
     let mut command = tokio::process::Command::new(cli);
     apply_cpu_limit(&mut command, cpu_cores);
     command.kill_on_drop(true).env("SOLIDCRAFT_GPU", gpu_policy);
-    if style == "viewport" {
+    let transparent_snapshot = style == "transparent-snapshot";
+    if style == "viewport" || transparent_snapshot {
         command.arg("snapshot").arg(in_path).args(["--view", "iso"]);
-        if coarse {
+        if coarse || transparent_snapshot {
             command.args(["--quality", "coarse", "--no-grid", "--no-axes"]);
+        }
+        if transparent_snapshot {
+            command.arg("--transparent");
         }
     } else {
         // The product renderer writes real straight-alpha PNG pixels. No color
@@ -1379,17 +1721,24 @@ async fn cli_snapshot_attempt(
             "60",
         ]);
     }
-    let res = tokio::time::timeout(
-        Duration::from_secs(90),
+    let timeout = if transparent_snapshot { 300 } else { 90 };
+    let res = match run_process(
         command
             .arg("--out")
             .arg(out_png)
-            .args(["--width", "512", "--height", "512"])
-            .output(),
+            .args(["--width", "512", "--height", "512"]),
+        Some(Duration::from_secs(timeout)),
+        cancel,
     )
     .await
-    .map_err(|_| CliFailure::Transient("preview renderer timed out".into()))?
-    .map_err(|e| CliFailure::Transient(format!("running the CLI: {e}")))?;
+    {
+        Ok(ProcessRun::Output(res)) => res,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(CliFailure::Transient("preview renderer timed out".into()));
+        }
+        Err(PdmError::Cancelled) => return Err(CliFailure::Cancelled),
+        Err(e) => return Err(CliFailure::Transient(e.to_string())),
+    };
     if !res.status.success() {
         let _ = std::fs::remove_file(out_png);
         return Err(CliFailure::Fatal(format!(
@@ -1421,21 +1770,24 @@ async fn cli_convert(
     in_path: &std::path::Path,
     out_step: &std::path::Path,
     cpu_cores: u32,
+    cancel: &mut Cancel,
 ) -> Result<(), CliFailure> {
-    let res = tokio::time::timeout(
-        Duration::from_secs(120),
-        limited_command(cli, cpu_cores)
-            .kill_on_drop(true)
-            .arg("run")
-            .arg(in_path)
-            .arg("--out")
-            .arg(out_step)
-            .arg("--quiet")
-            .output(),
-    )
-    .await
-    .map_err(|_| CliFailure::Transient("STEP conversion timed out".into()))?
-    .map_err(|e| CliFailure::Transient(format!("running the CLI: {e}")))?;
+    let mut convert = limited_command(cli, cpu_cores);
+    convert
+        .kill_on_drop(true)
+        .arg("run")
+        .arg(in_path)
+        .arg("--out")
+        .arg(out_step)
+        .arg("--quiet");
+    let res = match run_process(&mut convert, Some(Duration::from_secs(120)), cancel).await {
+        Ok(ProcessRun::Output(res)) => res,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(CliFailure::Transient("STEP conversion timed out".into()));
+        }
+        Err(PdmError::Cancelled) => return Err(CliFailure::Cancelled),
+        Err(e) => return Err(CliFailure::Transient(e.to_string())),
+    };
     if !res.status.success() {
         let _ = std::fs::remove_file(out_step);
         return Err(CliFailure::Fatal(format!(
@@ -1478,6 +1830,7 @@ async fn render_preview(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<Option<(String, i64)>, PdmError> {
     let version_id = version_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing version_id in job payload".into()))?;
@@ -1526,7 +1879,16 @@ async fn render_preview(
 
     let gpu_policy = gpu_policy_for(pool, job.org_id).await;
     let style = pdm_db::get_preview_style(pool, job.org_id).await?;
-    let png = match cli_snapshot(cli, &tmp_in, &out_png, &gpu_policy, &style, cfg.cpu_cores).await {
+    let style = if style == "transparent"
+        && std::env::var("PDM_GPU_TRANSPARENT_PREVIEWS").as_deref() == Ok("1")
+    {
+        "transparent-snapshot"
+    } else {
+        &style
+    };
+    let png = match cli_snapshot(cli, &tmp_in, &out_png, &gpu_policy, style, cfg.cpu_cores, cancel)
+        .await
+    {
         Ok(png) => png,
         Err(CliFailure::Fatal(direct_err)) => {
             // The CLI could not open the file as-is: for the B-rep CAD formats
@@ -1540,9 +1902,18 @@ async fn render_preview(
                 let _ = std::fs::remove_file(&out_png);
                 return fatal_preview(pool, version_id, CliFailure::Fatal(direct_err)).await;
             }
-            let via_step = match cli_convert(cli, &tmp_in, &tmp_step, cfg.cpu_cores).await {
+            let via_step = match cli_convert(cli, &tmp_in, &tmp_step, cfg.cpu_cores, cancel).await {
                 Ok(()) => {
-                    cli_snapshot(cli, &tmp_step, &out_png, &gpu_policy, &style, cfg.cpu_cores).await
+                    cli_snapshot(
+                        cli,
+                        &tmp_step,
+                        &out_png,
+                        &gpu_policy,
+                        style,
+                        cfg.cpu_cores,
+                        cancel,
+                    )
+                    .await
                 }
                 Err(CliFailure::Fatal(convert_err)) => Err(CliFailure::Fatal(format!(
                     "the CLI could not open or convert this .{ext} file — {convert_err} (opening it directly: {direct_err})"
@@ -1556,11 +1927,21 @@ async fn render_preview(
                     let _ = std::fs::remove_file(&out_png);
                     png
                 }
+                Err(CliFailure::Cancelled) => {
+                    let _ = std::fs::remove_file(&out_png);
+                    return Err(PdmError::Cancelled);
+                }
                 Err(e) => {
                     let _ = std::fs::remove_file(&out_png);
                     return fatal_preview(pool, version_id, e).await;
                 }
             }
+        }
+        Err(CliFailure::Cancelled) => {
+            let _ = std::fs::remove_file(&tmp_in);
+            let _ = std::fs::remove_file(&out_png);
+            let _ = std::fs::remove_file(&tmp_step);
+            return Err(PdmError::Cancelled);
         }
         Err(CliFailure::Transient(e)) => {
             let _ = std::fs::remove_file(&tmp_in);
@@ -1592,6 +1973,7 @@ async fn fatal_preview(
 ) -> Result<Option<(String, i64)>, PdmError> {
     let msg = match failure {
         CliFailure::Fatal(m) | CliFailure::Transient(m) => m,
+        CliFailure::Cancelled => "ended".into(),
     };
     if let Err(e) = pdm_db::store_thumbnail_error(pool, version_id, &msg).await {
         warn!(version = %version_id, error = %e, "recording the preview error failed");
@@ -1609,6 +1991,7 @@ async fn convert_cad(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<Option<(String, i64)>, PdmError> {
     let version_id = version_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing version_id in job payload".into()))?;
@@ -1643,17 +2026,17 @@ async fn convert_cad(
     std::fs::write(&tmp_in, &data).map_err(|e| PdmError::Storage(e.to_string()))?;
     let _ = std::fs::remove_file(&tmp_out);
 
-    let res = cli_convert(cli, &tmp_in, &tmp_out, cfg.cpu_cores).await;
+    let res = cli_convert(cli, &tmp_in, &tmp_out, cfg.cpu_cores, cancel).await;
     let _ = std::fs::remove_file(&tmp_in);
 
     if let Err(failure) = res {
-        let stderr = match failure {
-            CliFailure::Fatal(e) | CliFailure::Transient(e) => e,
-        };
         let _ = std::fs::remove_file(&tmp_out);
-        return Err(PdmError::Internal(format!(
-            "solvecraft-cli convert failed: {stderr}"
-        )));
+        return Err(match failure {
+            CliFailure::Fatal(e) | CliFailure::Transient(e) => {
+                PdmError::Internal(format!("solvecraft-cli convert failed: {e}"))
+            }
+            CliFailure::Cancelled => PdmError::Cancelled,
+        });
     }
 
     let step = std::fs::read(&tmp_out).map_err(|e| PdmError::Storage(e.to_string()))?;
@@ -1685,6 +2068,7 @@ async fn convert_to_solidcraft(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let version_id = version_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing version_id".into()))?;
@@ -1752,7 +2136,10 @@ async fn convert_to_solidcraft(
                 }
             }
             if std::path::Path::new(&dutchman).exists() {
-                run_dutchman(cfg, &dutchman, &input, &output, &settings).await?;
+                if cancel.is_set() {
+                    return Err(PdmError::Cancelled);
+                }
+                run_dutchman(cfg, &dutchman, &input, &output, &settings, cancel).await?;
             } else if let Some(cli) = cfg.solve_cli.as_deref()
                 && pdm_core::CAD_CONVERT_EXTS.contains(&file.ext.as_str())
             {
@@ -1761,7 +2148,7 @@ async fn convert_to_solidcraft(
                     "Dutchman is not installed; restating this .{} through the SolidCraft CLI instead (no feature history)",
                     file.ext
                 );
-                run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores).await?;
+                run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores, cancel).await?;
             } else {
                 return Err(PdmError::BadRequest(format!(
                     "Dutchman is not installed ({dutchman} is missing); set PDM_DUTCHMAN_CLI or keep PDM_DUTCHMAN_UPDATE enabled so the PDM pulls the latest release"
@@ -1773,7 +2160,7 @@ async fn convert_to_solidcraft(
                 .solve_cli
                 .as_deref()
                 .ok_or_else(|| PdmError::BadRequest("SolidCraft CLI is not configured".into()))?;
-            run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores).await?;
+            run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores, cancel).await?;
         }
     }
 
@@ -1809,6 +2196,7 @@ async fn run_dutchman(
     input: &std::path::Path,
     output: &std::path::Path,
     settings: &pdm_core::DutchmanSettings,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let mut command = tokio::process::Command::new(dutchman);
     apply_cpu_limit(&mut command, cfg.cpu_cores);
@@ -1834,15 +2222,18 @@ async fn run_dutchman(
     } else {
         command.arg("--no-verify");
     }
-    let result = tokio::time::timeout(dutchman_budget(cfg, settings), command.output())
-        .await
-        .map_err(|_| {
-            PdmError::Internal(format!(
+    let result = match run_process(&mut command, Some(dutchman_budget(cfg, settings)), cancel).await
+    {
+        Ok(ProcessRun::Output(result)) => result,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(PdmError::Internal(format!(
                 "Dutchman conversion timed out after {} s",
                 cfg.dutchman_timeout.as_secs()
-            ))
-        })?
-        .map_err(|e| PdmError::Internal(format!("running Dutchman: {e}")))?;
+            )));
+        }
+        Err(PdmError::Cancelled) => return Err(PdmError::Cancelled),
+        Err(e) => return Err(PdmError::Internal(format!("running Dutchman: {e}"))),
+    };
     if !result.status.success() {
         return Err(PdmError::Validation(format!(
             "Dutchman conversion failed: {}",
@@ -1890,6 +2281,7 @@ async fn onshape_import(
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,
     job: &Job,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let url = job
         .payload
@@ -1959,8 +2351,7 @@ async fn onshape_import(
     let bundle = work.path().join("import.onshape-bundle");
     let max_calls = settings.onshape_call_budget().to_string();
     let mut fetch = limited_command(&dutchman, cfg.cpu_cores);
-    let result = tokio::time::timeout(
-        dutchman_budget(cfg, &settings),
+    let result = match run_process(
         fetch
             .kill_on_drop(true)
             .env("ONSHAPE_ACCESS_KEY", access_key)
@@ -1973,17 +2364,26 @@ async fn onshape_import(
             .arg("--max-calls")
             .arg(&max_calls)
             .arg("--quiet")
-            .arg("--json")
-            .output(),
+            .arg("--json"),
+        Some(dutchman_budget(cfg, &settings)),
+        cancel,
     )
     .await
-    .map_err(|_| {
-        PdmError::Internal(format!(
-            "Onshape fetch timed out after {} s",
-            dutchman_budget(cfg, &settings).as_secs()
-        ))
-    })?
-    .map_err(|e| PdmError::Internal(format!("running Dutchman onshape fetch: {e}")))?;
+    {
+        Ok(ProcessRun::Output(result)) => result,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(PdmError::Internal(format!(
+                "Onshape fetch timed out after {} s",
+                dutchman_budget(cfg, &settings).as_secs()
+            )));
+        }
+        Err(PdmError::Cancelled) => return Err(PdmError::Cancelled),
+        Err(e) => {
+            return Err(PdmError::Internal(format!(
+                "running Dutchman onshape fetch: {e}"
+            )));
+        }
+    };
     if !result.status.success() {
         if String::from_utf8_lossy(&result.stderr).contains("unrecognized subcommand 'onshape'") {
             return Err(PdmError::Validation(format!(
@@ -2078,21 +2478,32 @@ async fn run_solidcraft_cli(
     input: &std::path::Path,
     output: &std::path::Path,
     cpu_cores: u32,
+    cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
-    let result = tokio::time::timeout(
-        Duration::from_secs(120),
-        limited_command(cli, cpu_cores)
-            .kill_on_drop(true)
+    let mut run = limited_command(cli, cpu_cores);
+    let result = match run_process(
+        run.kill_on_drop(true)
             .arg("run")
             .arg(input)
             .arg("--save")
             .arg(output)
-            .arg("--quiet")
-            .output(),
+            .arg("--quiet"),
+        Some(Duration::from_secs(120)),
+        cancel,
     )
     .await
-    .map_err(|_| PdmError::Internal("SolidCraft conversion timed out".into()))?
-    .map_err(|e| PdmError::Internal(format!("running SolidCraft conversion: {e}")))?;
+    {
+        Ok(ProcessRun::Output(result)) => result,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(PdmError::Internal("SolidCraft conversion timed out".into()));
+        }
+        Err(PdmError::Cancelled) => return Err(PdmError::Cancelled),
+        Err(e) => {
+            return Err(PdmError::Internal(format!(
+                "running SolidCraft conversion: {e}"
+            )));
+        }
+    };
     if !result.status.success() {
         return Err(PdmError::Validation(format!(
             "SolidCraft conversion failed: {}",
@@ -2106,6 +2517,25 @@ async fn run_solidcraft_cli(
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn router_layers_on_follows_env_or_org_setting() {
+        let on = pdm_core::NestDefaults {
+            router_layers: Some(true),
+            ..Default::default()
+        };
+        let off = pdm_core::NestDefaults {
+            router_layers: Some(false),
+            ..Default::default()
+        };
+        let unset = pdm_core::NestDefaults::default();
+        assert!(router_layers_on(true, None));
+        assert!(router_layers_on(true, Some(&off)));
+        assert!(router_layers_on(false, Some(&on)));
+        assert!(!router_layers_on(false, None));
+        assert!(!router_layers_on(false, Some(&unset)));
+        assert!(!router_layers_on(false, Some(&off)));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2136,19 +2566,54 @@ exit 4
         let Some(cli) = script.to_str() else {
             return;
         };
+        let mut cancel = cancel_unrequested();
         let Ok(png) = cli_snapshot(
             cli,
             &dir.path().join("model.step"),
             &dir.path().join("preview.png"),
             "auto",
-            "product",
+            "transparent",
             0,
+            &mut cancel,
         )
         .await
         else {
             return;
         };
         assert_eq!(png, b"preview");
+    }
+
+    /// `run_process` kills the child promptly when the end request arrives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_process_kills_the_child_when_cancelled() {
+        let (tx, rx) = watch::channel(false);
+        let mut cancel = Cancel {
+            rx,
+            flag: Arc::new(AtomicBool::new(false)),
+        };
+        // A process that would run for a long time; killing it must end the
+        // wait well before any budget or sleep elapses.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 30").kill_on_drop(true);
+        let started = tokio::time::Instant::now();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(true);
+        });
+        let out = tokio::join!(
+            flipper,
+            run_process(&mut cmd, Some(Duration::from_secs(120)), &mut cancel)
+        );
+        assert!(
+            matches!(out.1, Err(PdmError::Cancelled)),
+            "expected Cancelled, got {:#?}",
+            out.1
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "kill was not prompt"
+        );
     }
 
     fn job_with(kind: &str, payload: serde_json::Value) -> Job {
@@ -2164,6 +2629,16 @@ exit 4
             created_at: chrono::Utc::now(),
             progress: None,
             progress_note: String::new(),
+            cancel_requested: false,
+        }
+    }
+
+    /// A job with no pending end request.
+    fn cancel_unrequested() -> Cancel {
+        let (_tx, rx) = watch::channel(false);
+        Cancel {
+            rx,
+            flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2204,7 +2679,14 @@ exit 4
         let Some(store) = store else { return };
         let Some(pool) = lazy_pool() else { return };
         let job = job_with("totally.unknown", serde_json::json!({}));
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(matches!(outcome, Ok(Outcome::Done)));
     }
 
@@ -2217,7 +2699,14 @@ exit 4
             "preview.render",
             serde_json::json!({ "version_id": Uuid::new_v4().to_string() }),
         );
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(matches!(outcome, Ok(Outcome::Done)));
     }
 
@@ -2227,7 +2716,14 @@ exit 4
         let Some(store) = store else { return };
         let Some(pool) = lazy_pool() else { return };
         let job = job_with("preview.render", serde_json::json!({}));
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(matches!(outcome, Err(PdmError::Validation(_))));
     }
 
@@ -2245,7 +2741,14 @@ exit 4
                 "item_id": Uuid::new_v4().to_string(),
             }),
         );
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(matches!(outcome, Ok(Outcome::Done)));
     }
 
@@ -2258,7 +2761,14 @@ exit 4
             "cad.convert",
             serde_json::json!({ "version_id": Uuid::new_v4().to_string() }),
         );
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(matches!(outcome, Err(PdmError::Validation(_))));
     }
 
@@ -2409,7 +2919,14 @@ exit 4
             "design.analyze",
             serde_json::json!({ "version_id": version.id.to_string() }),
         );
-        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(None), &job).await;
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
         assert!(
             matches!(&outcome, Ok(Outcome::Measurements(m)) if m.get("skipped").and_then(|v| v.as_bool()) == Some(true)),
             "design.analyze without CLI should skip: {outcome:?}"
@@ -2559,7 +3076,7 @@ printf '{"ok":true,"mode":"history","history":{"rebuilt":3,"needing":3}}\n'
                 "filename": "bracket.f3d"
             }),
         );
-        let outcome = run_job_kind(&pool, &store, &cfg, &job).await;
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel_unrequested()).await;
         assert!(
             matches!(&outcome, Ok(Outcome::Done)),
             "cad.solidcraft through Dutchman should store the design: {outcome:?}"

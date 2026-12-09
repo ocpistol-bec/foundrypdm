@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Foundry PDM server
 #[derive(Parser)]
@@ -28,6 +28,28 @@ struct Args {
 
 type MainError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Stops the start: `PDM_PUBLIC_URL` is set but not valid. The reason never holds a secret.
+fn refuse_public_url(reason: &str) -> ! {
+    eprintln!(
+        "PDM_PUBLIC_URL is not valid: {reason}. Use the address that browsers use, for example https://pdm.example.com."
+    );
+    std::process::exit(1);
+}
+
+/// Stops the start: company sign-in settings are missing or not valid. The message names the
+/// variable and never holds the client secret.
+fn refuse_oidc(message: &str) -> ! {
+    eprintln!("company sign-in cannot start: {message}");
+    std::process::exit(1);
+}
+
+/// Stops the start: the leaver sync (SCIM) settings are not valid. The message names the variable
+/// and never holds the token.
+fn refuse_scim(message: &str) -> ! {
+    eprintln!("leaver sync (SCIM) cannot start: {message}");
+    std::process::exit(1);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), MainError> {
     let args = Args::parse();
@@ -38,6 +60,104 @@ async fn main() -> Result<(), MainError> {
         .with_env_filter(filter)
         .with_target(false)
         .init();
+
+    // The settings key seals the mail secrets. It is read once here, and the server starts in any
+    // state. The log names the state only, never the key or its path.
+    let settings_key = pdm_api::secrets::from_env();
+    match &settings_key {
+        pdm_api::secrets::SettingsKey::Ready(_) => info!("settings key: ready"),
+        pdm_api::secrets::SettingsKey::NotSet => info!("settings key: not set"),
+        pdm_api::secrets::SettingsKey::Broken(reason) => warn!("settings key: broken ({reason})"),
+    }
+    // PDM_SETTINGS_KEY_REQUIRED refuses a new mail secret while no key is set. Read once here.
+    let settings_key_required = pdm_api::secrets::key_required_from_env();
+    if settings_key_required && matches!(settings_key, pdm_api::secrets::SettingsKey::NotSet) {
+        warn!("PDM_SETTINGS_KEY_REQUIRED is on and no settings key is set, so new mail secrets will be refused until a key is set");
+    }
+    // PDM_HARD_DELETE_ROLE names the role that may hard-delete a project or an item. A bad value
+    // keeps the default, editor, and the start log says so.
+    let hard_delete_role = match pdm_api::parse_hard_delete_role(std::env::var("PDM_HARD_DELETE_ROLE").ok().as_deref()) {
+        Ok(role) => role,
+        Err(value) => {
+            warn!("PDM_HARD_DELETE_ROLE is not editor or admin ({value}), so hard deletes use editor");
+            "editor"
+        }
+    };
+    if let Some(mode) = pdm_api::secrets::loose_key_file_mode() {
+        warn!(
+            mode = format!("{mode:o}"),
+            "settings key file can be read by other users. Set its mode to 0600."
+        );
+    }
+
+    // The host's public address. It is the base of the company sign-in redirect. An invalid
+    // address stops the start.
+    // Read and checked only when company sign-in is on. With it off, the server starts as it did
+    // before, whatever PDM_PUBLIC_URL holds.
+    let sso_on = std::env::var("PDM_OIDC_ISSUER").is_ok_and(|v| !v.trim().is_empty());
+    // PDM_PUBLIC_URL is read whenever it is set. Mailbox sign-in needs it even without company sign-in.
+    let raw_public_url = match std::env::var("PDM_PUBLIC_URL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => Some("not valid text".to_owned()),
+    };
+    let public_url = match pdm_api::public_url::decide_public_url(raw_public_url.as_deref(), sso_on) {
+        pdm_api::public_url::PublicUrlDecision::Unset => None,
+        pdm_api::public_url::PublicUrlDecision::Use(url) => Some(url),
+        pdm_api::public_url::PublicUrlDecision::Refuse(reason) => refuse_public_url(&reason),
+        pdm_api::public_url::PublicUrlDecision::Ignore(reason) => {
+            warn!("PDM_PUBLIC_URL is not valid ({reason}) and is ignored. Set it to the address that browsers use, for example https://pdm.example.com. Company sign-in and mailbox sign-in need it.");
+            None
+        }
+    };
+    // The mail OAuth test switch reads its variables once here. With the switch on, the public
+    // address must be a loopback address, or the start stops.
+    let mail_oauth = pdm_api::MailOAuthEnv::from_env();
+    if mail_oauth.test_switch
+        && let Err(message) = pdm_api::test_switch_guard(public_url.as_deref())
+    {
+        eprintln!("mail sign-in test switch cannot start: {message}");
+        std::process::exit(1);
+    }
+
+    // Company sign-in (OpenID Connect). A setting that is missing or not valid stops the start.
+    // The messages name the variable and never hold the secret. The provider is not contacted here.
+    let oidc = match pdm_api::oidc_config::from_env() {
+        Err(message) => refuse_oidc(&message),
+        Ok(None) => {
+            info!("company sign-in: off");
+            None
+        }
+        Ok(Some(config)) => {
+            let issuer = config.issuer.clone();
+            match pdm_api::oidc_routes::OidcSetup::new(config) {
+                Ok(setup) => {
+                    info!("company sign-in: on (issuer {issuer})");
+                    Some(Arc::new(setup))
+                }
+                Err(err) => refuse_oidc(&err.to_string()),
+            }
+        }
+    };
+
+    // Leaver sync (SCIM). Off unless PDM_SCIM_TOKEN_FILE is set. A setting that is not valid stops the
+    // start. Missing company sign-in settings keep it off, and the log says which ones. The messages
+    // never hold the token.
+    let scim = match pdm_api::scim::from_env() {
+        Err(message) => refuse_scim(&message),
+        Ok(pdm_api::scim::Setup::Off) => {
+            info!("leaver sync (SCIM): off");
+            None
+        }
+        Ok(pdm_api::scim::Setup::Disabled(reason)) => {
+            warn!("leaver sync (SCIM): off. {reason}");
+            None
+        }
+        Ok(pdm_api::scim::Setup::On(config)) => {
+            info!("leaver sync (SCIM): on");
+            Some(Arc::new(config))
+        }
+    };
 
     let database_url = args
         .database_url
@@ -58,6 +178,36 @@ async fn main() -> Result<(), MainError> {
     pdm_db::migrate(&pool).await?;
     info!("migrations applied");
 
+    // Seals the plain mail secrets (key ready) and counts the stored ones. Logs counts only.
+    let secrets = pdm_api::settle_mail_secrets(&pool, &settings_key)
+        .await
+        .map_err(|e| format!("mail secrets check failed: {e}"))?;
+    match &settings_key {
+        pdm_api::secrets::SettingsKey::Ready(_) => {
+            if secrets.sealed_orgs > 0 {
+                info!(orgs = secrets.sealed_orgs, "moved the plain mail secrets of organizations to the sealed form");
+            }
+            if secrets.unopened_values > 0 {
+                warn!(
+                    "settings key: {} saved mail secrets do not open with this key",
+                    secrets.unopened_values
+                );
+            }
+        }
+        _ => {
+            if secrets.plain_orgs > 0 {
+                warn!("mail secrets are stored in plain text, set PDM_SETTINGS_KEY_FILE");
+            }
+            if secrets.sealed_values > 0 {
+                error!(
+                    state = settings_key.status_label(),
+                    count = secrets.sealed_values,
+                    "settings key is not ready, so saved mail secrets cannot be read"
+                );
+            }
+        }
+    }
+
     let backend = pdm_storage::Backend::from_env()
         .map_err(|e| format!("storage backend config failed: {e}"))?;
     let store = Arc::new(
@@ -77,6 +227,12 @@ async fn main() -> Result<(), MainError> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(24);
+    // Days a token made by a desktop client's device sign-in lasts. The client signs in again after.
+    let device_token_days: i64 = std::env::var("PDM_DEVICE_TOKEN_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(90)
+        .clamp(1, 3650);
     let sessions = pdm_api::SessionLimits::from_env();
     info!(
         idle_minutes = sessions.idle_minutes,
@@ -94,11 +250,21 @@ async fn main() -> Result<(), MainError> {
         store: store.clone(),
         max_upload,
         lease_hours,
+        device_token_days,
         started_at: std::time::Instant::now(),
         update: std::sync::Arc::new(tokio::sync::RwLock::new(pdm_update::UpdateState::default())),
         design_links,
         sessions,
+        auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
         events: pdm_api::EventHub::default(),
+        settings_key,
+        settings_key_required,
+        hard_delete_role,
+        public_url,
+        oidc,
+        scim,
+        mail_oauth,
+        mail_oauth_providers: std::sync::Arc::new(pdm_api::MailOAuthProviders::default()),
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());
@@ -254,7 +420,7 @@ async fn main() -> Result<(), MainError> {
         .await
         .map_err(|e| format!("bind {0} failed: {e}", args.listen))?;
     info!(listen = %args.listen, "PDM server listening");
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
         .map_err(|e| format!("server error: {e}"))?;
     Ok(())

@@ -64,7 +64,34 @@ use Need::{Admin, Editor, Operator, Public, Viewer};
 pub const POLICY: &[(&str, &str, Need)] = &[
     // Signing in and out, and one's own account.
     ("POST", "/auth/login", Public),
+    // Company sign-in: the config, the start, the provider's return and the collect. No one is signed in yet.
+    ("GET", "/auth/oidc/config", Public),
+    ("POST", "/auth/oidc/start", Public),
+    ("GET", "/auth/oidc/callback", Public),
+    ("GET", "/auth/oauth/mail/callback", Public),
+    ("POST", "/auth/oidc/collect", Public),
+    // Leaver sync: the identity provider's SCIM writes. The routes sit outside the layers of this
+    // table and check the SCIM token themselves, so no user role applies (like /auth/oidc/start).
+    ("POST", "/scim/v2/Users", Public),
+    ("PUT", "/scim/v2/Users/{id}", Public),
+    ("PATCH", "/scim/v2/Users/{id}", Public),
+    ("DELETE", "/scim/v2/Users/{id}", Public),
+    ("POST", "/scim/v2/Groups", Public),
+    ("PUT", "/scim/v2/Groups/{id}", Public),
+    ("PATCH", "/scim/v2/Groups/{id}", Public),
+    ("DELETE", "/scim/v2/Groups/{id}", Public),
+    // One-time password links, used before any sign-in. The routes check the link itself.
+    ("POST", "/auth/password-link/check", Public),
+    ("POST", "/auth/password-link", Public),
+    // Desktop client sign-in. The client's two calls are public: no one is signed in yet. Approving
+    // and refusing are for a signed-in user, who decides for their own desktop client.
+    ("POST", "/auth/device/start", Public),
+    ("POST", "/auth/device/token", Public),
+    ("POST", "/auth/device/{user_code}/approve", Viewer),
+    ("POST", "/auth/device/{user_code}/deny", Viewer),
     ("POST", "/auth/logout", Viewer),
+    // A user revokes one of their own tokens (for example, after a lost PC).
+    ("DELETE", "/me/tokens/{token_id}", Viewer),
     ("POST", "/me/password", Viewer),
     ("PUT", "/me/settings", Viewer),
     ("PUT", "/me/menu", Viewer),
@@ -95,8 +122,11 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/projects/{project_id}/main-assembly", Editor),
     ("PUT", "/projects/{project_id}/onshape-folder", Editor),
     ("POST", "/projects/{project_id}/onshape-folder/sync", Editor),
+    ("POST", "/projects/{project_id}/onshape-folder/sync/end", Editor),
     ("POST", "/projects/{project_id}/onshape-import", Editor),
     ("POST", "/projects/{project_id}/items", Editor),
+    // A new item at a project path. Viewers read paths. Only an editor adds an item.
+    ("POST", "/items/by-path", Editor),
     ("POST", "/projects/{project_id}/folders", Editor),
     // Items, files and versions.
     ("PUT", "/items/{item_id}", Editor),
@@ -131,8 +161,13 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/post-processors", Editor),
     ("POST", "/mfg-setups", Editor),
     ("POST", "/cam-projects", Editor),
+    ("POST", "/cam-projects/{id}/events", Editor),
     ("POST", "/nc-programs", Editor),
     ("POST", "/nc-programs/{id}/release", Editor),
+    ("POST", "/nc-programs/{id}/withdraw", Editor),
+    ("GET", "/nc-programs/{id}/pulls", Editor),
+    ("POST", "/nc-programs/{id}/floor-edits", Viewer),
+    ("GET", "/nc-programs/{id}/floor-edits", Editor),
     ("POST", "/production-jobs", Editor),
     ("POST", "/print-jobs", Editor),
     ("POST", "/sheet-metal", Editor),
@@ -140,12 +175,29 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/laser-nests", Editor),
     ("POST", "/laser-nests/{id}/cancel", Editor),
     ("POST", "/laser-nests/{id}/rerun", Editor),
+    // Ending a background job: queued ones settle at once, running ones are killed by the worker.
+    ("POST", "/jobs/{id}/cancel", Editor),
     // Users, tokens and settings. Host-wide settings need a host admin, as the handler checks.
     ("POST", "/users", Admin),
     ("POST", "/users/invite", Admin),
     ("PUT", "/users/{user_id}", Admin),
     ("POST", "/users/{user_id}/password", Admin),
+    ("POST", "/users/{user_id}/password-link", Admin),
+    ("DELETE", "/users/{user_id}/sign-in-lock", Admin),
     ("POST", "/users/{user_id}/tokens", Admin),
+    // Outside accounts and project members. The handlers check the admin role too.
+    ("PUT", "/users/{user_id}/kind", Admin),
+    // Company sign-in admin controls. The handlers also check the sign-in rules and the link rules.
+    ("PUT", "/users/{user_id}/sign-in", Admin),
+    ("POST", "/users/{user_id}/sso-link/confirm", Admin),
+    ("DELETE", "/users/{user_id}/sso-link", Admin),
+    ("GET", "/projects/{project_id}/members", Admin),
+    // Name problems: projects, folders and items with no name key, for an admin to rename.
+    ("GET", "/paths/problems", Admin),
+    // Leaver sync: the admin's view of the SCIM link (the card on the admin page).
+    ("GET", "/scim/status", Admin),
+    ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
+    ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
     ("PUT", "/settings/gpu-policy", Admin),
     ("PUT", "/settings/worker-limits", Admin),
@@ -161,6 +213,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/auto-update", Admin),
     ("PUT", "/settings/mail", Admin),
     ("POST", "/settings/mail/test", Admin),
+    ("DELETE", "/settings/mail/oauth", Admin),
+    ("POST", "/settings/mail/oauth/start", Admin),
+    ("POST", "/settings/mail/oauth/collect", Admin),
     ("PUT", "/settings/onshape", Admin),
     ("POST", "/settings/part-number-prefixes", Admin),
     ("DELETE", "/settings/part-number-prefixes/{category}", Admin),
@@ -234,6 +289,7 @@ pub async fn role_middleware(req: Request, next: Next) -> Result<Response, AppEr
 pub(crate) fn registered_routes() -> Vec<(String, String)> {
     let mut out = routes_in(include_str!("routes.rs"), "pub fn api_router()");
     out.extend(routes_in(include_str!("branding.rs"), "pub fn router()"));
+    out.extend(routes_in(include_str!("scim.rs"), "pub fn scim_router()"));
     out
 }
 
@@ -301,10 +357,31 @@ fn routes_in(src: &str, start_marker: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Reads `PDM_HARD_DELETE_ROLE`: `editor` (the default) or `admin`. A blank or unset value gives
+/// `editor`. Any other value is an `Err` with the value as written, and the caller keeps `editor`.
+pub fn parse_hard_delete_role(value: Option<&str>) -> Result<&'static str, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok("editor"),
+        Some(v) if v.eq_ignore_ascii_case("editor") => Ok("editor"),
+        Some(v) if v.eq_ignore_ascii_case("admin") => Ok("admin"),
+        Some(v) => Err(v.to_string()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_delete_role_is_editor_by_default_and_admin_when_set() {
+        assert_eq!(parse_hard_delete_role(None), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some("")), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some(" editor ")), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some("Admin")), Ok("admin"));
+        assert_eq!(parse_hard_delete_role(Some("operator")), Err("operator".to_string()));
+        assert_eq!(parse_hard_delete_role(Some("yes")), Err("yes".to_string()));
+    }
 
     #[test]
     fn every_write_route_has_a_role_and_every_policy_entry_is_a_route() {

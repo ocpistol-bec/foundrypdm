@@ -35,6 +35,10 @@ the *original nominal curves* (not the solver's collision polygons).
      allowed* (let the solver place mirrored copies), and *grain* (align this
      part's grain with the sheet's). The same part can be added on multiple
      lines with different options.
+    - **Layers** — on each line, *what each layer of the part's flat pattern
+      is on this nest*: cut through, blind to a depth (router), mark, or
+      ignore. Left on *Auto* the layer's name decides, as before; pinning a
+      layer overrides the name. See *Layer roles*.
 
    The parts are pinned to exact CAD versions and their flat-pattern blobs at
    queue time (immutability).
@@ -47,9 +51,12 @@ the *original nominal curves* (not the solver's collision polygons).
    `manifest.json`: settings, parts with their item and version, and every
    placement).
 
-Mixed materials or thicknesses within one run are rejected; group them into
-separate runs. A source CAD version being superseded flags the nest **stale**
-without changing its stored outputs.
+Mixed materials or thicknesses within one run are rejected by default; the
+create panel asks whether to nest them in the same run anyway, and a confirmed
+run (or a `mixed_ok: true` create body) nests them together, recording the
+first part's material and thickness on the run. Grouping into separate runs
+is still the recommendation. A source CAD version being superseded flags the
+nest **stale** without changing its stored outputs.
 
 ## API
 
@@ -64,6 +71,7 @@ without changing its stored outputs.
 | `GET /laser-nests/{id}/sheets/{i}/dxf` | Download one sheet's DXF |
 | `GET /laser-nests/{id}/sheets/{i}/preview` | One sheet's SVG preview |
 | `GET /laser-nests/{id}/package` | ZIP of all sheets (DXF + preview) + `MANIFEST.txt` + `manifest.json` (runs that recorded one) |
+| `GET /items/{id}/flat-pattern/layers` | List the part's flat-pattern layers with the role the nest would guess for each — what the create panel's per-line layer picks are prefilled from |
 
 Creation body:
 
@@ -97,11 +105,14 @@ millimetre values.)
 optional. When the request leaves them out, the org's nest default size
 applies, or the first sheet in `sheets`. With no size from any of these, the
 create fails with HTTP 422. The other values default as described under
-Defaults. Per-part overrides: `file_version_id`, `layer_cut`,
-`layers_mark`, `unit`, `mirror`, `allow_mirror`, `grain`, `step_angle`,
-`priority`, `label`, `use_bounding_box`, `common_edge`, `min_qty`,
-`filler_qty`. The same `item_id` may appear on multiple part lines with
-different options.
+Defaults. `"mixed_ok": true` admits parts that do not all share the same
+material or thickness into one run. Per-part overrides: `file_version_id`,
+`layers_mark`, `layer_roles`, `unit`, `mirror`, `allow_mirror`, `grain`,
+`step_angle`, `priority`, `label`, `use_bounding_box`, `common_edge`,
+`min_qty`, `filler_qty`. The same `item_id` may appear on multiple part lines
+with different options. `layer_roles` pins what each layer of the part's
+flat pattern does on the nest (see *Layer roles* below); omit it (or send an
+empty array) and the name-based detection applies, as before.
 
 **Multiple sheet sizes.** `sheets` (all dimensions in `units`) lists
 sheet-size definitions the worker works through *in order*: it fills each size
@@ -242,10 +253,10 @@ the moved layout failed, the solver's own would be kept.
 
 **Nest in cut-outs (optional, off by default).** When *nest in cut-outs* is
 on, after the solver places each sheet the engine seats remaining demand
-copies inside the open cut-outs of parts already placed on that sheet, so the
-run can finish on fewer sheets. This saves material; it is not a cosmetic
-re-arrangement — a seated copy counts as placed demand and is not placed
-again elsewhere. Only through cut-outs are seats: a blind router pocket
+copies inside open cut-outs so the run can finish on fewer sheets. It also
+moves copies already on the new sheet into available cut-outs to free open
+stock. Each seated copy counts once toward demand. Only through cut-outs are
+seats. A blind router pocket
 (`DEPTH_*` layer) leaves material beneath it, so a copy cannot sit in it.
 Seating respects the line's own options: the copy is tried at the line's
 allowed rotations (and mirrored, if the line allows), and a line that nests by
@@ -346,6 +357,11 @@ and names the layer; so does a flat pattern that already uses a router layer
 name for something else. Other layers (bend lines, `TEXT`, `ETCH`,
 `PERFORATION`) are left as they are. Uploaded flat patterns are not renamed.
 
+An admin can also turn router layers on for the organization. Open the
+Nesting defaults card on the Settings page and tick Router layers. The
+setting is stored as `routerLayers` in the nest defaults. `PDM_ROUTER_LAYERS=1`
+turns router layers on for every organization. Off is the default.
+
 The nest then keeps each contour's own layer through to the sheet DXF
 (`part::assemble_keeping_layers`; `STOCK` is the sheet border), and chains loose
 edges layer by layer. A blind feature leaves material under it, so it doesn't
@@ -356,6 +372,51 @@ end up in the bottom face.
 Off (the default), nothing changes: generated flat patterns keep SolidCraft's
 layers, and every cut contour on a sheet is named after the part's first cut
 layer.
+
+## Layer roles
+
+What a layer *does* on a nest — cut through, blind at a depth, mark, or
+ignore — used to be read from the layer's name: `BEND*`/`ETCH*`/`MARK*`/
+`PERF*` and the like become marks, `DEPTH_<mm>` becomes a blind cut, and
+everything else is a through cut. A part can pin its layers instead, per part
+line:
+
+```json
+"parts": [
+  {
+    "item_id": "…", "quantity": 8,
+    "layer_roles": [
+      { "layer": "POCKET", "role": "blind", "depth_mm": 4.0 },
+      { "layer": "BEND_UP", "role": "cut" },
+      { "layer": "REF", "role": "ignore" }
+    ]
+  }
+]
+```
+
+`role` is `cut` (through), `blind` (a router cut to `depth_mm`, millimetres,
+that leaves material under it), `mark` (bend/etch lines that follow the part
+but are not cut) or `ignore` (the layer's geometry is left out of the nest
+entirely). A `blind` role without a positive `depth_mm` is a 422, as is a
+role name outside that set, a blank layer, or the same layer twice
+(case-insensitively). The roles are recorded on the part line in the database,
+echoed by the detail, and written to the manifest (`layer_roles`, with
+`resolved_blind_layers` next to it so a downloaded manifest names the layers
+that ended up blind). The nest treats a blind contour exactly as a cut
+contour — material is kept under it, so it is not a hole in the part's area,
+and a part with a blind feature is never placed mirrored — and `depth_mm`
+carries through to the manifest for downstream CAM.
+
+A named layer in the plan is authoritative: its role wins over the name, and
+a `blind` entry's depth is taken from the plan, not from the name. Layers the
+plan does not name fall back to the name-based detection exactly as before,
+so an all-`cut`/no-plan line behaves identically to legacy runs.
+
+For the panel: `GET /items/{id}/flat-pattern/layers` returns each layer of
+the item's flat pattern and the role the nest would guess
+(`{ item_id, layers: [ { layer, auto, depth_mm } ] }`, `auto` ∈
+`cut`/`blind`/`mark`), using the same heuristics the worker uses; the panel's
+role pick is prefilled from `auto` and a blind pick from `depth_mm`.
 
 ## Pinned engine
 
@@ -381,4 +442,8 @@ contract and `docs/sparrow-laser-implementation-plan.md` for the full design.
   (`tests/fixtures/solidcraft-flat-panel.dxf`) through router layers; with
   `SPARROW_BIN`, also the real Sparrow and the sheet DXF, asserting that
   `OUTLINE`, `THROUGH` and `DEPTH_<mm>` survive and the panel is never mirrored.
+- `apps/pdm-server/tests/e2e_laser_nests.rs` (live, `PDM_E2E=1`) — mixed
+  materials/thicknesses preflight + confirm, and layer roles: the flat
+  pattern's layers listed with their guessed role, a plan pinned on a part
+  line, an all-auto line storing no plan, and malformed plans refused.
 - The live PDM API + worker exercise the full create → nest → export path.

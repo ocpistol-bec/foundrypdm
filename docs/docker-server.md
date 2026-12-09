@@ -78,14 +78,43 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_CLI_UPDATE` | `1` | Auto-update the bundled SolidCraft CLI (boot + every 6 h); `0` opts out |
 | `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
 | `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
+| `PDM_GMAIL_SERVICE_ACCOUNT_FILE` | `/run/secrets/pdm-gmail-sa.json` | Key file (JSON) of the Google service account for the Gmail API mail mode. Read at each send. Set it on the service that sends the mail, and mount the file read-only. |
+| `PDM_MAIL_OAUTH_TEST` | off | Set to `1` to allow `http://` for mail addresses, including the mail sign-in and session addresses, and to read the two overrides below. Tests only. The server logs a warning at start when it is on, and it refuses to start unless `PDM_PUBLIC_URL` is a loopback address. See [Mail accounts](mail-accounts.md). |
+| `PDM_GOOGLE_ISSUER_OVERRIDE` | unset | Replaces the Google issuer address of the signed-in Google mail mode. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
+| `PDM_GMAIL_API_BASE` | unset | Replaces the Gmail API address. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
+| `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
+| `PDM_SETTINGS_KEY_REQUIRED` | `off` | When `1` or `true`, a new SMTP password or JMAP token is refused while no settings key is set (409, `settings_key_not_set`). A save that sends no new secret still works. |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
 | `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
+| `PDM_HARD_DELETE_ROLE` | `editor` | The role that may hard-delete a project or an item: `editor` or `admin`. Another value keeps `editor` and logs a warning. |
 | `PDM_SESSION_IDLE_MINUTES` | `120` | A web sign-in ends after this many minutes without a request (`0` = never); see [Sign-in sessions](#sign-in-sessions) |
 | `PDM_SESSION_LIFETIME_MINUTES` | `720` | A web sign-in ends this many minutes after it was made, however busy (`0` = no limit) |
+| `PDM_PASSWORD_MIN_LENGTH` | `4` | The least number of characters in a new password, from `4` to `1024`. A value outside that range, or not a whole number, keeps `4` and logs a warning. |
+| `PDM_PASSWORD_REFUSE_COMMON` | `off` | When `1` or `true`, a new password is also refused if it is a common password, or the account's email or the part of the email before "@". |
+| `PDM_PASSWORD_ENDS_SESSIONS` | `off` | When `1` or `true`, a new password ends the account's other portal sign-ins. API tokens and device tokens stay. |
+| `PDM_LOGIN_FREE_ATTEMPTS` | `5` | Failed sign-ins on an account before its next attempt waits |
+| `PDM_LOGIN_BASE_WAIT_SECS` | `30` | The first wait after the free attempts. Each further failure doubles it |
+| `PDM_LOGIN_MAX_WAIT_SECS` | `3600` | The longest wait on an account |
+| `PDM_LOGIN_MAX_FAILURES` | `100` | Failed sign-ins on an account before sign-in is held until an administrator unlocks it or sets a new password |
+| `PDM_LOGIN_IP_FAILURES` | `100` | Failed sign-ins from one address within the window before that address waits (`0` = no limit) |
+| `PDM_LOGIN_IP_WINDOW_SECS` | `900` | The window for the address limit |
+| `PDM_TRUST_PROXY` | off | Set to `1` behind your own proxy. The address is then the last `X-Forwarded-For` entry. Without it, every client behind the proxy shares one address |
+| `PDM_INVITE_LINK_HOURS` | `72` | How long an invitation's password link works, in hours (`1` to `720`). The link points to the portal address in Settings > Mail. A value below `1` keeps the default, and a larger one counts as `720` |
+| `PDM_RESET_LINK_MINUTES` | `60` | How long a new-password link that an administrator sends works, in minutes (`1` to `1440`). A value below `1` keeps the default, and a larger one counts as `1440` |
+| `PDM_PUBLIC_URL` | unset | The address that browsers use, for example `https://pdm.example.com`. The company sign-in redirect address is this address plus `/auth/oidc/callback`. It is needed for company sign-in (`PDM_OIDC_ISSUER`) and for mailbox sign-in, see [Mail accounts](mail-accounts.md). A value that is not valid stops the start when company sign-in is on. Otherwise the server logs a warning, names the variable, and ignores the value. With `PDM_MAIL_OAUTH_TEST=1` the value must be a loopback address, or the start stops. |
+| `PDM_OIDC_ISSUER` | unset | The issuer URL of the company sign-in provider, with its path and trailing slash. Empty or unset turns company sign-in off. Must use `https://` unless `PDM_OIDC_ALLOW_HTTP=1`. See [Company sign-in](company-sign-in.md). |
+| `PDM_OIDC_CLIENT_ID` | unset | The client ID of the OIDC client at the provider. Required when `PDM_OIDC_ISSUER` is set. |
+| `PDM_OIDC_CLIENT_SECRET_FILE` | unset | File that holds the client secret of the OIDC client, trimmed. Required when `PDM_OIDC_ISSUER` is set. The server never prints the secret. |
+| `PDM_OIDC_ORG` | unset | The name of the organization that company sign-ins use. Required when `PDM_OIDC_ISSUER` is set. |
+| `PDM_OIDC_BUTTON` | `Sign in with company account` | The text of the company sign-in button. Empty or unset keeps the default. |
+| `PDM_SCIM_TOKEN_FILE` | unset | File that holds the bearer token that the identity provider sends to `/scim/v2`, trimmed, at least 32 characters. Set it to turn leaver sync on. Leaver sync also needs `PDM_OIDC_ISSUER` and `PDM_OIDC_ORG`. Without them it stays off, and the start log names the missing setting. A token that is too short, or a file that cannot be read, stops the start. The server never prints the token. See [Company sign-in](company-sign-in.md), "Leaver sync (SCIM)". |
+| `PDM_OIDC_ALLOW_HTTP` | off | Set to `1` to allow an `http://` issuer. Use it on test stacks only. It is accepted only when `PDM_PUBLIC_URL` is `127.0.0.1`, `::1` or `localhost`, or the server refuses to start. The server logs a warning at start when it is on. |
+
+If a held administrator cannot sign in, and no other administrator can clear the hold, run `pdm-cli set-password` on the server. It sets a new password for the user and clears the hold. This is the recovery route for a held sole administrator.
 | `PDM_MAX_UPLOAD_BYTES` | `2147483648` | Upload cap (2 GiB) |
 | `SOLIDCRAFT_GPU` | `auto` | `auto` / `hardware` / `software` / `cpu`. Previews do not use it: each preview job passes the server-wide **Preview renderer** choice instead (see [GPU](#gpu-thumbnails)) |
 | `PDM_PORTAL_DIR` | `/opt/pdm/portal` | Static web UI (index.html, app.js) |
@@ -160,6 +189,34 @@ The process runs migrations on boot. The DB user needs permission to create tabl
 ### External S3
 
 Set `PDM_S3_*` to AWS, MinIO, Garage, etc. Create the bucket before starting PDM.
+
+### Settings key
+
+When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. With `PDM_SETTINGS_KEY_REQUIRED` on, a new secret is refused in place of that, and the start log says so. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
+
+The file holds 64 hex characters, which is one 32-byte key. Make it with:
+
+```
+openssl rand -hex 32 > /srv/pdm/secrets/settings.key
+chmod 600 /srv/pdm/secrets/settings.key
+```
+
+- Set the file mode to 0600, so only the account that runs the server can read it. On Unix, a key file that other users can read is logged at start with its mode, and the server still uses it.
+- The file holds one key. The server reads at most 1 KiB of it. A larger file is broken, with the reason `key file too large`. A byte order mark at the start of the file is ignored.
+- Keep the key out of database and file backups. Keep a copy of the key in a place of your own. A backup of the database holds the sealed secrets, and without the key they cannot be opened.
+- In a container, mount the file into the container and set the variable to the path inside it.
+- The server reads the key once at start. Restart the server after you change the file.
+
+The state of the key shows in **Settings → Mail server**. The server log names the state at start: `not set`, `ready` or `broken`. It never names the key itself.
+
+What happens in each state:
+
+- **No key set.** The server starts. A new password or token is stored in plain text, as it was before the settings key existed. The mail card shows a warning: "Secrets are stored without encryption." Plain secrets still send. A stored sealed secret that cannot be opened makes the mail not configured.
+- **Key file missing, unreadable or not 64 hex characters.** The server starts. A new password or token is refused with `settings_key_broken`. Sends that need a sealed secret fail with `settings_key_broken`. Secrets stored in plain text still send.
+- **Key changed.** A sealed secret that does not open with the current key fails its send with `settings_secret_unreadable`. Restore the old key file and restart the server, or enter the password or token again. A new save replaces the sealed value.
+- **Ready key at start.** The server seals each secret that is still stored in plain text, in one database transaction. The log counts the organizations it changed. A new password or token is sealed when you save it.
+
+**Secrets saved before the key was set.** A password or token that was stored in plain text before the key existed is still in old database backups and in the row history of the database. Sealing it at start does not remove those copies. After the first start with a key, change the SMTP password and the JMAP token at the mail provider, then enter the new values in Settings.
 
 ## GPU (thumbnails)
 
@@ -269,10 +326,17 @@ PDM_BUILD_TAG=V.01-37 docker compose -f solidcraft-pdm/docker/pdm-dev.yml up -d
 
 These are **not** env vars; they live in the org (Admin → Settings), except where marked server-wide:
 
-- **Mail server** — SMTP host, port, user, password, from, STARTTLS/TLS. Required for **Invite user**.
+- **Mail server.** Choose a mode: SMTP (the default), Gmail API or JMAP. Set the From address and the fields of that mode. Required for **Invite user** and password links. See the mail modes below.
 - **Onshape** — API access key + secret, default PDM project. Required for **Send to manufacturing**.
 - **Preview renderer** — server-wide GPU policy for preview snapshots (default Auto); only a host admin changes it.
 - **Part-number prefixes** — auto part numbers.
+
+**Mail modes.** The mode decides how invites and password links are sent:
+- SMTP sends through any SMTP server.
+- Gmail API sends as the From address's Google Workspace user. A service account with domain-wide delegation of `gmail.send` signs the request. The key file stays on the server, at the path in `PDM_GMAIL_SERVICE_ACCOUNT_FILE`. The portal shows only the client email and client ID.
+- JMAP sends through a JMAP server, such as Fastmail or Stalwart. Enter its session address and an API token. The portal never shows the token.
+
+The Gmail API and JMAP modes use `https://` addresses only. A JMAP server's `apiUrl` must have the same scheme, host and port as the session address. Otherwise the message is refused before the token is sent.
 
 Do not put SMTP or Onshape secrets in git.
 

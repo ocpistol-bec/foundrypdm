@@ -24,21 +24,37 @@ mod design_link;
 mod error;
 mod events;
 mod mail;
+mod mail_oauth;
+mod mail_oauth_routes;
 mod menu;
 mod onshape;
+pub mod oidc_client;
+pub mod oidc_config;
+pub mod oidc_link;
+pub mod oidc_routes;
+mod outside;
 mod portal;
+pub mod public_url;
 mod reading_font;
 mod release_approval;
 mod roles;
+pub use roles::parse_hard_delete_role;
 mod routes;
+pub mod scim;
+pub mod secrets;
+mod security;
 mod session;
 mod state;
 
 pub use auth::{Authed, auth_middleware};
 pub use design_link::DesignLinks;
 pub use error::AppError;
+pub use mail::{SecretsAtStart, settle_mail_secrets};
+pub use mail_oauth::{MailOAuthEnv, test_switch_guard};
+pub use mail_oauth_routes::MailOAuthProviders;
 pub use events::{EventHub, spawn_listener as spawn_event_listener};
 pub use routes::version_info;
+pub use security::AuthPolicy;
 pub use session::SessionLimits;
 pub use state::AppState;
 
@@ -59,12 +75,22 @@ fn portal_dir() -> Option<std::path::PathBuf> {
 pub fn build_router(state: AppState) -> Router {
     // Every API route's least role, checked after routing (see `roles`). The portal page and the
     // static files added below are outside it, and public.
+    // Outside accounts reach only `outside::ALLOWED`, in their own projects. The gate is the outer
+    // layer, so it runs first and sees the matched route and the caller.
     let api = routes::api_router()
         .merge(branding::router())
-        .route_layer(middleware::from_fn(roles::role_middleware));
+        .route_layer(middleware::from_fn(roles::role_middleware))
+        .route_layer(middleware::from_fn_with_state(state.clone(), outside::outside_gate));
 
     let mut router: Router<AppState> = Router::new();
     router = router.merge(api);
+    // Leaver sync (SCIM) has its own token. The role and outside layers above do not apply to it.
+    // The gate checks the token before any handler or body read. The log layer is outermost, so
+    // refused requests are logged too.
+    let scim_routes = scim::scim_router()
+        .route_layer(middleware::from_fn_with_state(state.clone(), scim::gate))
+        .layer(middleware::from_fn(scim::log_request));
+    router = router.merge(scim_routes);
 
     if let Some(dir) = portal_dir() {
         // `no-cache` makes browsers revalidate on every load so a redeployed
@@ -95,7 +121,18 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
-        .layer(TraceLayer::new_for_http());
+        // Records the client address that the sign-in throttle counts (outside the auth check).
+        .layer(middleware::from_fn_with_state(state.clone(), security::client_ip_layer))
+        // The span holds the method and the path only. The default span also records the URI, and
+        // the callback's query holds the provider's code and state.
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+            tracing::debug_span!(
+                "request",
+                method = %request.method(),
+                path = %request.uri().path(),
+                version = ?request.version(),
+            )
+        }));
 
     router.with_state(state)
 }

@@ -36,7 +36,6 @@ function myId(){ return ME && ME.user ? ME.user.id : null; }
 function myName(){ return ME && ME.user ? (ME.user.display_name || ME.user.email) : ""; }
 function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
   const L = {viewer:0, operator:1, editor:2, admin:3}; return (L[r]??0) >= (L[min]??0); }
-
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
@@ -73,7 +72,7 @@ async function api(method, path, body, rawBody, retried){
   if (!r.ok){
     const info = apiErrorText(r.status, data);
     const e = new Error(info.message);
-    e.status = r.status; e.code = info.code; e.detail = info.detail;
+    e.status = r.status; e.code = info.code; e.detail = info.detail; e.reason = info.reason;
     // A signed-in session ended (it expired, was signed out in another tab, or the account was
     // disabled): keep the page and what was typed on it, ask for the password again, then repeat
     // this request once. The sign-in dialog opens above an open web editor, so its model is kept.
@@ -93,10 +92,10 @@ async function api(method, path, body, rawBody, retried){
   return data;
 }
 function apiErrorText(status, data){
-  let detail = "", code = "";
+  let detail = "", code = "", reason = "";
   if (data && typeof data === "object" && data.error){
     if (typeof data.error === "string") detail = data.error;
-    else { detail = data.error.message || ""; code = data.error.code || ""; }
+    else { detail = data.error.message || ""; code = data.error.code || ""; reason = data.error.reason || ""; }
   } else if (typeof data === "string") detail = data.trim();
   if (/<\s*(!doctype|html|head|body)\b/i.test(detail) || detail.length > 300) detail = "";
   detail = detail
@@ -121,7 +120,7 @@ function apiErrorText(status, data){
   else plain = "the server refused the request";
   const message = status === 401 || (status === 404 && !says) ? plain
     : (!own && detail) || plain + " (HTTP " + status + ")";
-  return { message, detail, code };
+  return { message, detail, code, reason };
 }
 // One sign-in dialog for every request that hit the ended session; resolves true once signed in.
 // Declining keeps the page as it is and offers the dialog again from a message.
@@ -946,7 +945,7 @@ function openModal(title, fields, submit, extraHtml, into){
     const err = document.createElement("div"); err.className = "modal-err"; err.id = uid + "-err";
     err.setAttribute("role", "alert"); err.hidden = true; body.appendChild(err);
     const foot = document.createElement("div"); foot.className = "modal-foot";
-    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Cancel";
+    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = opt.cancelLabel || "Cancel";
     const ok = document.createElement("button"); ok.type = "button"; ok.textContent = label;
     ok.className = opt.danger ? "danger" : "primary";
     foot.appendChild(cancel); foot.appendChild(ok);
@@ -1057,6 +1056,7 @@ async function connectFromToken(){
     ME = await api("GET", "/me");
     localStorage.setItem("pdm_token", TOKEN);
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){
     authBusy(false);
     if (silent){ TOKEN = ""; localStorage.removeItem("pdm_token");
@@ -1084,9 +1084,41 @@ async function signin(){
     }
     TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
     $("login_password").value = "";
-    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
+}
+
+// Desktop app sign-in. A desktop app opens /?device=CODE. Once the user is signed in, the portal
+// shows the app's name and code, and the user approves or refuses. Nothing is approved on load.
+function deviceSignInFromAddress(){
+  const code = new URLSearchParams(location.search).get("device");
+  if (!code) return;
+  history.replaceState(null, "", location.pathname + location.hash);
+  deviceSignInPrompt(code);
+}
+
+// Refuse, Escape and the close button refuse the request. An unexpected request is refused when the
+// user closes the dialog.
+async function deviceSignInPrompt(code){
+  let req;
+  try { req = await api("GET", "/auth/device/" + encodeURIComponent(code)); }
+  catch(e){ toast("This desktop sign-in expired or is not known: " + e.message, "err", 6000); return; }
+  const approved = await openModal("Approve desktop sign-in?", [],
+    { label: "Approve sign-in", busyLabel: "Approving…", cancelLabel: "Refuse", onSubmit: async () => {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/approve"); return true; } },
+    "<p class='modal-note'>A desktop app asks to sign in as you.</p>" +
+    "<p class='modal-note'>Desktop app: " + esc(req.client || "(no name)") + "<br>Code: " + esc(req.user_code) + "</p>" +
+    "<p class='modal-note'>Approve only if the desktop app shows this same code. If you did not start a sign-in, select Refuse. If you close this dialog, the sign-in is refused.</p>");
+  if (approved === null){
+    try {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/deny");
+      toast("Desktop sign-in refused", "err", 6000);
+    } catch(e){ toast("Desktop sign-in: " + e.message, "err"); }
+    return;
+  }
+  toast("The desktop app is signed in. You can close this tab.", "ok", 6000);
 }
 
 // /auth/login answers 400 bad_request when the email exists in several organizations
@@ -1110,6 +1142,201 @@ async function signout(){
   if (TOKEN){ try { await api("POST", "/auth/logout"); } catch(e){} }
   TOKEN = ""; ME = null; localStorage.removeItem("pdm_token");
   location.reload();
+}
+
+// ── company sign-in (OpenID Connect) ─────────────────────────────────────
+// The flow starts and ends on the public origin, where sessionStorage and crypto.subtle work.
+// The browser secret stays in sessionStorage. The server keeps only its SHA-256 hash.
+let SSO_ON = false, SSO_CFG = null;
+// Reads the company sign-in fragment and clears it at once, before the router or the password link
+// reads the address.
+function takeSsoFragment(){
+  const h = location.hash || "";
+  let found = null;
+  if (h.startsWith("#sso=")) found = { handoff: h.slice(5) };
+  else if (h.startsWith("#sso_error=")) found = { error: h.slice(11) };
+  else if (h === "#sso_start") found = { start: true };
+  if (found){ try { history.replaceState(null, "", location.pathname + location.search); } catch(e){} }
+  return found;
+}
+// A same-origin path only: one "/" at the start, no "//" or "/\", no control characters or
+// backslash, 512 characters at most.
+function ssoSafeReturnPath(p){
+  if (typeof p !== "string" || p.length > 512 || !/^\/(?![\/\\])/.test(p) || /[\x00-\x1f\x7f\\]/.test(p)) return "/";
+  return p;
+}
+function ssoHex(bytes){ return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""); }
+function ssoRandomHex(n){ const b = new Uint8Array(n); crypto.getRandomValues(b); return ssoHex(b); }
+async function ssoSha256Hex(text){
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return ssoHex(new Uint8Array(d));
+}
+// The sign-in view's text for a refusal reason. No reason, or a reason not listed, gives the generic text.
+function ssoErrorText(reason){
+  const text = {
+    no_account: "You have no PDM account. Ask a PDM admin.",
+    not_staff: "This account cannot use the company sign-in. Sign in with your password.",
+    inactive: "Your PDM account is turned off. Ask a PDM admin.",
+    password_account: "Your PDM account uses a password. Sign in with your password.",
+    link_pending: "Another PDM admin must confirm the link to your company account. Ask a PDM admin, then sign in again.",
+    link_conflict: "Your PDM account is linked to another company account. Ask a PDM admin.",
+    no_email: "The company sign-in did not send an email address. Ask your IT admin.",
+    email_unverified: "The company sign-in says your email address is not checked. Ask your IT admin."
+  };
+  return Object.prototype.hasOwnProperty.call(text, reason) ? text[reason] : "The company sign-in did not finish. Try again.";
+}
+function ssoShowError(reason){
+  const msg = $("sso-msg");
+  if (msg){ msg.textContent = ssoErrorText(reason); msg.hidden = false; }
+}
+// GET /auth/oidc/config: shows the company sign-in button when the server has it on.
+async function ssoLoadConfig(){
+  let cfg = null;
+  try { cfg = await api("GET", "/auth/oidc/config"); } catch(e){ cfg = null; }
+  SSO_CFG = cfg && cfg.enabled ? cfg : null;
+  SSO_ON = !!SSO_CFG;
+  const box = $("sso-box"), btn = $("sso-start");
+  if (box && btn){
+    btn.textContent = SSO_ON ? (cfg.button || "Sign in with company account") : "";
+    box.hidden = !SSO_ON;
+  }
+  const note = $("sso-note");
+  if (note) note.hidden = !SSO_ON;
+  return SSO_CFG;
+}
+// The flow starts on the public origin. From another origin this sends the page there with #sso_start
+// and returns true, so nothing else runs here. Returns false when the page is already on that origin.
+function ssoHopToPublic(cfg){
+  let origin = "";
+  try { origin = new URL(cfg.public_url).origin; }
+  catch(e){ toast("The company sign-in address is not valid. Ask a PDM admin.", "err", 6000); return true; }
+  if (origin === location.origin) return false;
+  location.assign(cfg.public_url.replace(/\/+$/, "") + location.pathname + location.search + "#sso_start");
+  return true;
+}
+// Where the portal opens after a company sign-in: "/", or "/?device=CODE" while a desktop app waits
+// for approval, so that the prompt opens after the sign-in.
+function ssoReturnPath(){
+  const code = new URLSearchParams(location.search).get("device");
+  return code ? "/?device=" + encodeURIComponent(code) : "/";
+}
+// Makes the browser secret, sends its hash, then opens the provider's sign-in page.
+async function ssoBegin(){
+  const btn = $("sso-start");
+  if (btn) btn.disabled = true;
+  try {
+    const secret = ssoRandomHex(32);
+    sessionStorage.setItem("pdm_sso_secret", secret);
+    const hash = await ssoSha256Hex(secret);
+    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: ssoReturnPath() });
+    if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
+    location.assign(r.url);
+  } catch(e){
+    try { sessionStorage.removeItem("pdm_sso_secret"); } catch(_){}
+    if (btn) btn.disabled = false;
+    toast("Company sign-in: " + e.message, "err", 6000);
+  }
+}
+// Collects the hand-off with the browser secret. The secret is removed first, on every path. Without a
+// secret the server is not asked, so a failure does not count in the sign-in throttle.
+async function ssoCollect(handoff){
+  let secret = "";
+  try {
+    secret = sessionStorage.getItem("pdm_sso_secret") || "";
+    sessionStorage.removeItem("pdm_sso_secret");
+  } catch(e){ secret = ""; }
+  let d = null;
+  if (handoff && secret){
+    try { d = await api("POST", "/auth/oidc/collect", { handoff: handoff, browser_secret: secret }); }
+    catch(e){ d = null; }
+  }
+  if (!d || !d.token || !d.user){ ssoShowError(); return false; }
+  // The same sign-in state as a password sign-in, then the normal start-up.
+  TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
+  // The sign-in method comes from the server: the hand-off's user, else GET /me, before the password controls render.
+  let signIn = d.user.sign_in || d.sign_in;
+  if (!signIn){ try { signIn = (await api("GET", "/me")).sign_in; } catch(e){ signIn = undefined; } }
+  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn, password_min_length: d.password_min_length };
+  try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
+  enterWorkspace();
+  deviceSignInFromAddress();
+  return true;
+}
+// Start-up for the company sign-in fragment. Returns true when it took over the start-up. The start
+// never hops: only the button hops, so a public address that redirects cannot make a loop.
+function ssoOnLoad(frag, cfgPromise){
+  if (!frag) return false;
+  if (frag.handoff !== undefined){ $("login-view").classList.remove("hidden"); ssoCollect(frag.handoff); return true; }
+  if (frag.error !== undefined){ $("login-view").classList.remove("hidden"); ssoShowError(frag.error); return true; }
+  if (frag.start){
+    $("login-view").classList.remove("hidden");
+    cfgPromise.then(cfg => {
+      if (!cfg) return;
+      let pub = "";
+      try { pub = new URL(cfg.public_url).origin; } catch(e){}
+      if (pub === location.origin){ ssoBegin(); return; }
+      // Only the public origin holds the browser secret, so this page stops and names that address.
+      const msg = $("sso-msg");
+      if (msg){ msg.textContent = "Open the PDM at " + cfg.public_url + " to use the company sign-in."; msg.hidden = false; }
+    });
+    return true;
+  }
+  return false;
+}
+// Company sign-in: an account that uses it has no PDM password, so the portal shows no password control for it.
+function userPasswordAllowed(u){ return !(u && u.sign_in === "sso"); }
+function myPasswordAllowed(){ return !(ME && ME.sign_in === "sso"); }
+const SSO_STAFF_NOTE = "<p class='modal-note'>This person signs in with the company account.</p>";
+// Company sign-in cell of a user row: the sign-in method, the link state and, for a link, its details.
+function ssoSignInCell(u){
+  if (u.kind === "outside") return "<span class='muted'>Password</span>";
+  const method = u.sign_in === "sso" ? "Company sign-in" : "Password";
+  const link = u.sso_link || "none";
+  const state = link === "pending" ? "Link pending" : link === "linked" ? "Linked" : "No link";
+  let html = "<span>" + esc(method) + "</span><br><span class='dim'>" + esc(state) + "</span>";
+  if (link !== "none") html += "<br><span class='dim mono'>Email at link: " + esc(u.sso_link_email || "—") + "</span>" +
+    "<br><span class='dim mono'>Subject: " + esc(u.sso_link_subject || "—") + "</span>" +
+    "<br><span class='dim'>Link made " + esc(fmtDate(u.sso_link_created_at)) + "</span>";
+  return html;
+}
+// Company sign-in buttons of a user row. Admin only. Confirm link is not offered on your own row.
+function ssoButtons(u, ssoOn){
+  let b = "";
+  if (ssoOn && u.kind !== "outside" && (u.sign_in || "password") === "password")
+    b += " <button class='small' data-sso-use='" + esc(u.id) + "'" + hostLock(u) + ">Use company sign-in</button>";
+  if (u.sso_link === "pending" && u.id !== myId())
+    b += " <button class='small' data-sso-confirm='" + esc(u.id) + "'" + hostLock(u) + ">Confirm link</button>";
+  if (u.sso_link === "pending" || u.sso_link === "linked")
+    b += " <button class='small' data-sso-remove='" + esc(u.id) + "'" + hostLock(u) + ">Remove link</button>";
+  return b;
+}
+// Admin: makes a staff user's sign-in the company sign-in. Only pdm-cli moves a user back to a password.
+async function ssoUseCompany(u){
+  const ok = await openModal("Use company sign-in for " + u.email + "?", [],
+    { label: "Use company sign-in", busyLabel: "Saving…", onSubmit: async () => {
+      await api("PUT", "/users/" + u.id + "/sign-in", { sign_in: "sso" }); return true; } },
+    "<p class='modal-note'>The sign-in method changes to the company account. Only pdm-cli on the server can move this user back to a password.</p>");
+  if (!ok) return;
+  toast("Company sign-in set for “" + u.email + "”", "ok");
+  render(false);
+}
+// Admin: confirms a pending company link. The server refuses a confirm by the user themself.
+async function ssoConfirmLink(u){
+  try {
+    await api("POST", "/users/" + u.id + "/sso-link/confirm");
+    toast("Company link confirmed for “" + u.email + "”", "ok");
+    render(false);
+  } catch(e){ toast("Confirm link: " + e.message, "err"); }
+}
+// Admin: removes a user's company link after a confirm dialog.
+async function ssoRemoveLink(u){
+  const ok = await openModal("Remove the company link for " + u.email + "?", [],
+    { label: "Remove link", busyLabel: "Removing…", danger: true, onSubmit: async () => {
+      await api("DELETE", "/users/" + u.id + "/sso-link"); return true; } },
+    "<p class='modal-note'>The link to this company account is removed. The next company sign-in makes a new link.</p>");
+  if (!ok) return;
+  toast("Company link removed for “" + u.email + "”", "ok");
+  render(false);
 }
 
 async function loadCommon(){
@@ -2085,6 +2312,8 @@ function feedIcon(action){
     "item.release_requested":"ic-approval", "item.lifecycle_transitioned":"ic-revision",
     "approval.requested":"ic-approval", "approval.decided":"ic-approval",
     "approval.approve":"ic-approval", "approval.reject":"ic-approval",
+    "nc_program.released":"ic-revision", "nc_program.withdrawn":"ic-revision", "nc_program.floor_edit":"ic-warning",
+    "cam_project.built":"ic-revision", "cam_project.refreshed":"ic-revision",
     "item.comment":"ic-comment", "folder.created":"ic-folder", "project.created":"ic-project",
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
     "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
@@ -2098,6 +2327,8 @@ function feedIcon(action){
 // Activity tab and the audit log. "{t}" is where the event's object goes; a phrase
 // without it names no object. Codes missing here are shown humanised (eventSentence).
 const EVENT_LABELS = {
+  "mail.oauth_connected":"connected the mail sign-in", "mail.oauth_disconnected":"disconnected the mail sign-in",
+  "mail.oauth_reconnect_needed":"the mail sign-in needs a reconnect",
   "item.created":"created {t}", "item.updated":"updated {t}",
   "item.checkin":"checked in {t}", "item.checkout":"checked out {t}",
   "item.undo_checkout":"ended the lock on {t}",
@@ -2113,6 +2344,9 @@ const EVENT_LABELS = {
   "approval.decided":"decided on the release of {t}",
   "approval.approve":"approved the release of {t}",
   "approval.reject":"rejected the release of {t}",
+  "nc_program.released":"released an NC program for {t}", "nc_program.withdrawn":"withdrew an NC program for {t}",
+  "nc_program.floor_edit":"recorded a shop-floor edit of {t}",
+  "cam_project.built":"built CAM project {t}", "cam_project.refreshed":"refreshed CAM project {t}",
   "folder.created":"created folder {t}",
   "project.created":"created project {t}", "project.updated":"updated project {t}",
   "project.archived":"archived project {t}", "project.unarchived":"unarchived project {t}",
@@ -2124,11 +2358,19 @@ const EVENT_LABELS = {
   "user.created":"added user {t}", "user.invited":"invited {t}", "user.updated":"updated user {t}",
   "user.login":"signed in", "user.password_changed":"changed their password",
   "user.password_set":"set a new password for {t}",
+  "user.password_link_made":"made a password link for {t}", "user.password_set_by_link":"chose a password with a link",
+  "user.sign_in_cleared":"unlocked the sign-in of {t}",
+  "user.kind_changed":"changed the account kind of {t}",
+  "outside.download":"downloaded {t} with an outside account",
+  "project.member_added":"gave an outside account access to {t}",
+  "project.member_removed":"removed an outside account's access to {t}",
   "user.token_created":"created an access token for {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
   "laser_nest.create":"queued a nest", "laser_nest.rerun":"re-ran a nest",
   "laser_nest.cancel":"cancelled a nest",
+  "job.cancel_requested":"asked to end a background task",
+  "job.cancelled":"ended a background task",
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
@@ -2138,6 +2380,16 @@ const EVENT_LABELS = {
   "production_job.status_changed":"changed the status of a production job for {t}",
   "print_job.created":"added a print job for {t}",
   "print_job.status_changed":"changed the status of a print job for {t}",
+  // Company sign-in and its admin controls.
+  "user.sign_in_sso":"signed in with the company account",
+  "user.sso_link":"linked the company account of {t}",
+  "user.sso_link_pending":"asked for a link to the company account of {t}",
+  "user.sso_link_confirmed":"confirmed the company account link of {t}",
+  "user.sso_link_removed":"removed the company account link of {t}",
+  "user.sign_in_method":"changed the sign-in method of {t}",
+  // Desktop app sign-in and access tokens.
+  "auth.device_sign_in":"signed in a desktop app", "auth.device_approved":"approved a desktop sign-in",
+  "auth.device_denied":"refused a desktop sign-in", "auth.token_revoked":"revoked an access token",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -2160,11 +2412,15 @@ const DETAIL_LABELS = {
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+// The sign-in values an audit event carries (user.sign_in_method) as the portal names them.
+function signInLabel(v){ return v === "password" ? "Password" : v === "sso" ? "Company sign-in" : String(v); }
 function formatDetail(ev){
   const d = ev && ev.detail;
   if (!d || typeof d !== "object" || Array.isArray(d)) return [];
   const out = [];
-  if (d.from != null && d.to != null) out.push(["Lifecycle state", lifecycleLabel(d.from) + " to " + lifecycleLabel(d.to)]);
+  const signIn = ev && ev.action === "user.sign_in_method";
+  const stateLabel = v => (signIn ? signInLabel(v) : lifecycleLabel(v));
+  if (d.from != null && d.to != null) out.push([signIn ? "Sign-in method" : "Lifecycle state", stateLabel(d.from) + " to " + stateLabel(d.to)]);
   // The key feedTarget names the object by, and a project's own name, are already in the sentence.
   const named = d.part_number ? "part_number" : d.name ? "name" : d.filename ? "filename" : "";
   const userName = id => { const u = UMAP[id]; return u ? (u.display_name || u.email) : ""; };
@@ -2190,7 +2446,7 @@ function formatDetail(ev){
       out.push([DETAIL_LABELS.external_id, clipText(String(v), 120)]); continue;
     }
     if (k === "status") val = humanize(v);
-    else if (k === "from" || k === "to") val = lifecycleLabel(v);
+    else if (k === "from" || k === "to") val = stateLabel(v);
     else if (k === "owner_id"){ val = userName(v); if (!val) continue; }
     else if (k === "assignees"){
       const ids = Array.isArray(v) ? v : [v];
@@ -2377,7 +2633,10 @@ function itemType(it){
 // Rows drawn by itemsTable, by id, so a row's menu can find its item in any list.
 const ITEM_ROWS = new Map();
 // sort = { key, dir } marks the sorted column (aria-sort) when given.
-function itemsTable(list, showProject, selSet, sort){
+// hide, when given, is a Set of column keys left out (see ITEM_COLUMNS).
+function itemsTable(list, showProject, selSet, sort, hide){
+  const on = key => !(hide && hide.has(key));
+  if (!on("project")) showProject = false;
   if (!list.length) return "<div class='empty'>No items match. Upload a file or create an item.</div>";
   for (const it of list) ITEM_ROWS.set(it.id, it);
   // Sort buttons only where the caller sorts (sort given); elsewhere plain headings.
@@ -2386,11 +2645,12 @@ function itemsTable(list, showProject, selSet, sort){
     "><button type='button' class='thsort' data-fk='sort:" + key + "'>" + label + "</button></th>";
   const head = "<thead><tr>" +
     (selSet ? "<th style='width:28px'></th>" : "") +
-    sortTh("_name", "Name") + sortTh("part_number", "Part number") +
-    "<th>Type</th>" +
+    sortTh("_name", "Name") + (on("pn") ? sortTh("part_number", "Part number") : "") +
+    (on("type") ? "<th>Type</th>" : "") +
     (showProject ? "<th>Project</th>" : "") +
-    "<th>State</th><th>Version</th>" +
-    sortTh("modified_at", "Modified") + sortTh("owner_name", "Owner") + "<th>Lock</th>" +
+    (on("state") ? "<th>State</th>" : "") + (on("version") ? "<th>Version</th>" : "") +
+    (on("modified") ? sortTh("modified_at", "Modified") : "") + (on("owner") ? sortTh("owner_name", "Owner") : "") +
+    (on("lock") ? "<th>Lock</th>" : "") +
     "<th style='width:32px'></th></tr></thead>";
   const rows = list.map(it => {
     const k = kindInfo(it.mime_type, it.filename);
@@ -2403,24 +2663,154 @@ function itemsTable(list, showProject, selSet, sort){
         "<span class='fileicon' title='" + esc(k.label) + "'>" + k.icon + "</span>" +
         "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" +
         esc(nm) + "</a>" + archBadge(it.archived_at) + "</span></td>" +
-       "<td class='mono pn'>" + esc(it.part_number) + "</td>" +
-       "<td class='muted'>" + [kindBadge(it.mime_type, it.filename), type === "—" ? "" : type, smBadge(it)]
-         .filter(Boolean).join(" ") + "</td>" +
+       (on("pn") ? "<td class='mono pn'>" + esc(it.part_number) + "</td>" : "") +
+       (on("type") ? "<td class='muted'>" + [kindBadge(it.mime_type, it.filename), type === "—" ? "" : type, smBadge(it)]
+         .filter(Boolean).join(" ") + "</td>" : "") +
        (showProject ? "<td class='muted'>" + esc(it._project || PMAP[it.project_id]?.name || "—") + "</td>" : "") +
-      "<td>" + stateBadge(it.lifecycle_state) + "</td>" +
-      "<td style='white-space:nowrap'>" + (it.head_version_seq != null ? "v" + it.head_version_seq : "—") +
-        (it.latest_revision ? " " + revBadge(it.latest_revision) : "") + "</td>" +
-      "<td class='muted'>" + fmtTime(it.modified_at) + "</td>" +
-      "<td class='muted'>" + esc(it.owner_name || "—") + "</td>" +
-      "<td>" + (it.locked_by ? "<span style='color:var(--warn)' title='checked out'>" + kindSvg("ic-lock") + " " + esc(it.locked_by) + "</span>" : "") + "</td>" +
+      (on("state") ? "<td>" + stateBadge(it.lifecycle_state) + "</td>" : "") +
+      (on("version") ? "<td style='white-space:nowrap'>" + itemVersionText(it) + "</td>" : "") +
+      (on("modified") ? "<td class='muted'>" + fmtTime(it.modified_at) + "</td>" : "") +
+      (on("owner") ? "<td class='muted'>" + esc(it.owner_name || "—") + "</td>" : "") +
+      (on("lock") ? "<td>" + lockText(it) + "</td>" : "") +
       "<td style='text-align:right'><button class='kebab-btn' data-kb='item' data-kid='" + it.id +
         "' title='Item actions'>⋮</button></td>" +
       "</tr>";
   }).join("");
   return "<table>" + head + "<tbody>" + rows + "</tbody></table>";
 }
+function itemVersionText(it){
+  return (it.head_version_seq != null ? "v" + it.head_version_seq : "—") +
+    (it.latest_revision ? " " + revBadge(it.latest_revision) : "");
+}
+function lockText(it){
+  return it.locked_by ? "<span style='color:var(--warn)' title='checked out'>" + kindSvg("ic-lock") + " " +
+    esc(it.locked_by) + "</span>" : "";
+}
+
+// ── Items page display options (kept per browser) ──────────────────────
+// view: details (table), list (compact names in columns) or tiles (cards with a large preview).
+// size: preview size, s to xl. group: how rows are gathered under headings. hide: table columns left out.
+const ITEM_VIEWS = [["details","Details"],["list","List"],["tiles","Tiles"]];
+const ITEM_SIZES = [["s","S"],["m","M"],["l","L"],["xl","XL"]];
+const ITEM_GROUPS = [["none","No grouping"],["folder","Project › folder"],["project","Project"],
+  ["classification","Category"],["type","File type"],["state","State"],["owner","Owner"]];
+const ITEM_COLUMNS = [["pn","Part number"],["type","Type"],["project","Project"],["state","State"],
+  ["version","Version"],["modified","Modified"],["owner","Owner"],["lock","Lock"]];
+function itemsViewPrefs(raw){
+  let v = raw;
+  if (typeof raw === "string"){ try { v = JSON.parse(raw); } catch(e){ v = null; } }
+  if (!v || typeof v !== "object") v = {};
+  const pick = (x, list, d) => list.some(o => o[0] === x) ? x : d;
+  const cols = ITEM_COLUMNS.map(c => c[0]);
+  return {
+    view: pick(v.view, ITEM_VIEWS, "details"),
+    size: pick(v.size, ITEM_SIZES, "m"),
+    group: pick(v.group, ITEM_GROUPS, "none"),
+    hide: Array.isArray(v.hide) ? [...new Set(v.hide.filter(k => cols.includes(k)))] : [],
+  };
+}
+function loadItemsView(){
+  try { return itemsViewPrefs(localStorage.getItem("pdm_items_view")); } catch(e){ return itemsViewPrefs(null); }
+}
+function saveItemsView(p){
+  try { localStorage.setItem("pdm_items_view", JSON.stringify(itemsViewPrefs(p))); } catch(e){}
+}
+// The heading an item goes under. folderPath maps a folder id to "Folder / Subfolder".
+function itemGroupLabel(it, by, folderPath){
+  const proj = it._project || (typeof PMAP !== "undefined" && PMAP[it.project_id] && PMAP[it.project_id].name) || "No project";
+  switch (by){
+    case "project": return proj;
+    case "folder": {
+      const f = it.folder_id ? ((folderPath && folderPath[it.folder_id]) || "Unknown folder") : "";
+      return f ? proj + " › " + f : proj + " › (project root)";
+    }
+    case "classification": return it.classification || "No category";
+    case "type": return it.sheet_metal ? "Sheet metal" : kindInfo(it.mime_type, it.filename).label;
+    case "state": return lifecycleLabel(it.lifecycle_state);
+    case "owner": return it.owner_name || "No owner";
+    default: return "";
+  }
+}
+// Groups in name order (a project's root before its folders); items keep the order they came in.
+function groupItems(list, by, folderPath){
+  if (!by || by === "none") return [{ label:"", items:list }];
+  const m = new Map();
+  for (const it of list){
+    const k = itemGroupLabel(it, by, folderPath);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(it);
+  }
+  const rootLast = k => k.endsWith("(project root)") ? k.replace("(project root)", "") : k + " ";
+  return [...m.entries()]
+    .sort((a, b) => (by === "folder" ? rootLast(a[0]).localeCompare(rootLast(b[0])) : a[0].localeCompare(b[0])))
+    .map(([label, items]) => ({ label, items }));
+}
+// Folder paths for the projects in a list, fetched once per project and kept for a minute.
+const FOLDER_PATHS = new Map();
+async function itemsFolderPaths(list){
+  const pids = [...new Set(list.map(it => it.project_id).filter(Boolean))];
+  const out = {};
+  await Promise.all(pids.map(async pid => {
+    let c = FOLDER_PATHS.get(pid);
+    if (!c || Date.now() - c.at > 60000){
+      const folders = await api("GET", "/projects/" + pid + "/folders").then(d => d.folders || []).catch(() => null);
+      if (!folders) return;
+      c = { at: Date.now(), paths: Object.fromEntries(folderPathOptions(folders).filter(o => o.value).map(o => [o.value, o.label])) };
+      FOLDER_PATHS.set(pid, c);
+    }
+    Object.assign(out, c.paths);
+  }));
+  return out;
+}
+// List and Tiles views: one card per item, the same click, menu and selection as a table row.
+function itemsTiles(list, selSet, mode){
+  for (const it of list) ITEM_ROWS.set(it.id, it);
+  return "<div class='itiles " + (mode === "list" ? "ilist" : "igrid") + "' role='list'>" + list.map(it => {
+    const k = kindInfo(it.mime_type, it.filename);
+    const nm = itemName(it);
+    const sel = selSet ? "<input type='checkbox' class='itsel' data-sel='" + it.id + "' aria-label='Select " + esc(nm) + "'" +
+      (selSet.has(it.id) ? " checked" : "") + " onclick='event.stopPropagation()'>" : "";
+    const kebab = "<button class='kebab-btn' data-kb='item' data-kid='" + it.id + "' title='Item actions'>⋮</button>";
+    const name = "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" + esc(nm) + "</a>";
+    if (mode === "list")
+      return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
+        "' role='listitem' data-id='" + it.id + "'>" + sel +
+        "<span class='thumb-sm' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
+        "<span class='itx'>" + name + "<span class='mono dim pn'>" + esc(it.part_number) + "</span></span>" +
+        archBadge(it.archived_at) + kebab + "</div>";
+    return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
+      "' role='listitem' data-id='" + it.id + "'>" +
+      "<div class='itop'>" + sel + "<div class='grow'></div>" + kebab + "</div>" +
+      "<span class='thumb-sm ibig' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
+      "<div class='itx'>" + name +
+        "<div class='mono dim pn'>" + esc(it.part_number) + "</div>" +
+        "<div class='imeta'>" + kindBadge(it.mime_type, it.filename) + smBadge(it) + stateBadge(it.lifecycle_state) +
+          "<span class='dim'>" + itemVersionText(it) + "</span>" + archBadge(it.archived_at) + "</div>" +
+        (it.locked_by ? "<div class='imeta'>" + lockText(it) + "</div>" : "") +
+      "</div></div>";
+  }).join("") + "</div>";
+}
+// The display menu on the Items page: view, preview size, grouping and table columns.
+function itemsDisplayBar(p){
+  const seg = (attr, list, cur, label) => "<div class='seg' role='group' aria-label='" + label + "'>" +
+    list.map(([v, l]) => "<button type='button' data-fk='" + attr + ":" + v + "' data-" + attr + "='" + v + "' aria-pressed='" + (cur === v) + "'" +
+      (cur === v ? " class='on'" : "") + ">" + l + "</button>").join("") + "</div>";
+  return "<div class='row idisp' style='margin-bottom:8px'>" +
+    "<span class='dim'>View</span>" + seg("iv", ITEM_VIEWS, p.view, "View") +
+    "<span class='dim'>Preview size</span>" + seg("isz", ITEM_SIZES, p.size, "Preview size") +
+    "<label class='dim' for='igroup'>Group by</label><select id='igroup'>" +
+      ITEM_GROUPS.map(([v, l]) => "<option value='" + v + "'" + (p.group === v ? " selected" : "") + ">" + l + "</option>").join("") +
+    "</select>" +
+    (p.view === "details" ?
+      "<details class='icols'><summary>Columns</summary><div class='icolsmenu'>" +
+        ITEM_COLUMNS.map(([k, l]) => "<label><input type='checkbox' data-fk='icol:" + k + "' data-icol='" + k + "'" +
+          (p.hide.includes(k) ? "" : " checked") + "> " + l + "</label>").join("") +
+      "</div></details>" : "") +
+    "</div>";
+}
+
 function wireItemTable(container, opts){
-  container.querySelectorAll("tr.clickable").forEach(tr => {
+  container.querySelectorAll("tr.clickable, .itile.clickable").forEach(tr => {
     tr.addEventListener("click", e => {
       // The name is a real link: Ctrl/Cmd/Shift-click opens it in a new tab or window.
       const a = e.target.closest && e.target.closest("a[href]");
@@ -2457,6 +2847,8 @@ function cachedItem(id){
 async function menuItem(id){
   return cachedItem(id) || (await api("GET", "/items/" + id)).item;
 }
+// Hard delete of a project or an item needs the role the server names (PDM_HARD_DELETE_ROLE).
+function canHardDelete(){ return isRole((ME && ME.hard_delete_role) || "editor"); }
 // Filtered by role (viewers browse and download; editors change) and by state. On the item's own
 // page the header already offers opening, uploading and releasing.
 function itemMenuEntries(it){
@@ -2487,7 +2879,7 @@ function itemMenuEntries(it){
     entries.push({ label:"Mark obsolete…", act: () => doLifecycle(it.id, "obsolete", it) });
   entries.push("sep");
   entries.push({ label: it.archived_at ? "Unarchive" : "Archive", act: () => doArchiveItem(it.id, it) });
-  entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
+  if (canHardDelete()) entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
   return entries;
 }
 // Menu items are buttons: arrow keys move, Escape closes and returns focus to what opened the menu.
@@ -2560,7 +2952,7 @@ async function openKebabMenu(ev, id, kind){
       { label: "Edit", act: () => doEditProject(id) },
       { label: p && p.archived_at ? "Unarchive" : "Archive", act: () => doArchiveProject(id) },
       "sep",
-      { label: "Delete…", danger: true, act: () => doDeleteProject(id) },
+      ...(canHardDelete() ? [{ label: "Delete…", danger: true, act: () => doDeleteProject(id) }] : []),
     ];
   } else {
     const seq = MENU_SEQ.n;
@@ -2589,6 +2981,11 @@ function wireKebabs(container){
 }
 document.addEventListener("click", e => {
   if (!e.target.closest("#kebabmenu") && !e.target.closest("button.kebab-btn")) hideKebab();
+});
+// "End" buttons on queued or running tasks: task menu, dashboard Active jobs, Jobs page.
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-jend]");
+  if (b) endJob(b.dataset.jend, b);
 });
 document.addEventListener("keydown", e => { if (e.key === "Escape"){ hideKebab(); hideCtx(); } });
 document.addEventListener("scroll", hideKebab, true);
@@ -2808,12 +3205,40 @@ async function doCheckout(id, item){
   finally { doCheckout.busy.delete(id); }
 }
 doCheckout.busy = new Set();
+// The lease calls name this computer, so the server matches the lease holder (see lockHeldError).
+function workstationQuery(){ return "workstation=" + encodeURIComponent(location.hostname); }
+// The same user's lease on another computer. The user takes it over on purpose: the dialog asks
+// first, and says that unsaved work on that computer is not checked in.
+async function takeOverLease(itemId, lock){
+  const ws = (lock && lock.workstation) || "another computer";
+  const ok = await openModal("Take over the lease from " + ws + "?", [],
+    { label: "Take over", busyLabel: "Taking over…", onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() + "&force=true");
+      await api("POST", "/items/" + itemId + "/checkout", { workstation: location.hostname });
+      return true; } },
+    "<p class='modal-note'>Unsaved work on that computer is not checked in.</p>");
+  if (!ok) return;
+  toast("Lease taken over from " + ws, "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
+// An admin ends another user's lease. The dialog asks first and names the holder.
+async function releaseLease(itemId, lock){
+  const who = lockName(lock) || "another user";
+  const ok = await openModal("Release the lease held by " + who + "?", [],
+    { label: "Release lease", danger: true, busyLabel: "Releasing…", onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() + "&force=true");
+      return true; } },
+    "<p class='modal-note'>Unsaved work on their computer is not checked in.</p>");
+  if (!ok) return;
+  toast("Lease released", "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
 async function doUndo(id, item){
   if (doUndo.busy.has(id)) return;
   doUndo.busy.add(id);
   const it = item || cachedItem(id), pn = (it && it.part_number) || "the item";
   try {
-    await api("DELETE", "/items/" + id + "/checkout");
+    await api("DELETE", "/items/" + id + "/checkout?" + workstationQuery());
     if (ROUTE.name === "detail" && DETAIL.id === id) render(false);
     else CUR_RELOAD && CUR_RELOAD();
     toast("Lock ended for " + pn, "ok", { action: { label:"Undo", run: () => doCheckout(id, it) } });
@@ -2869,6 +3294,9 @@ function ncDefaultState(){
     // leaving the view and coming back keeps the user's edits.
     name: "", defaultsApplied: false, defaultsNote: "", unitNote: "", touched: {},
     preflight: {}, preflightMsg: "", busy: false,
+    // Per-item flat-pattern layer lists, fetched on demand for the line's
+    // "what each layer is" controls: item_id → {status, layers?} | {status, err?}.
+    layerInfo: {},
   };
 }
 let NC = ncDefaultState();
@@ -2897,6 +3325,128 @@ function ncDefaultLine(itemId){
   return { item_id: itemId, quantity:1, mirror_mode:"original",
     grain:"any", step_angle:90, priority:1, label:"", use_bounding_box:false,
     common_edge:false, min_qty:0, filler_qty:0 };
+}
+
+// ── What each layer is on the nest ──────────────────────────────────────
+// A part line can pin the role of the layers of its flat pattern: cut
+// (through), blind (to a depth, for a router), mark (bend/etch lines that
+// follow the part) or ignore. "Auto" (the default) leaves it to the names.
+// The roles live on the line (`l.layers`: layer → role, `l.layerDepths`:
+// layer → mm); only non-auto roles are sent to the API.
+const NC_LAYER_ROLES = [
+  ["cut", "Cut (through)"],
+  ["blind", "Blind (depth)"],
+  ["mark", "Mark"],
+  ["ignore", "Ignore"],
+];
+// The line's layer roles ready for the API: an array of {layer, role,
+// depth_mm?}, or undefined when every layer stays on auto, or {error: layer}
+// when a blind layer has no usable depth.
+function ncLineRoles(l){
+  if (!l.layers || !Object.keys(l.layers).length) return undefined;
+  let bad = null;
+  const roles = Object.keys(l.layers).map(k => {
+    const role = l.layers[k];
+    if (role === "auto" || !role) return null;
+    const r = { layer: k, role };
+    if (role === "blind"){
+      const d = l.layerDepths ? l.layerDepths[k] : null;
+      if (d == null || isNaN(d) || d <= 0){ bad = k; return null; }
+      r.depth_mm = d;
+    }
+    return r;
+  }).filter(Boolean);
+  if (bad) return { error: bad };
+  return roles.length ? roles : undefined;
+}
+// The "what each layer is" block of the selected line: the flat pattern's
+// layers with a role pick each. Replaces only this block (outerHTML), so the
+// line's other controls keep their state and bindings.
+function ncLayerBoxHtml(l){
+  const info = NC.layerInfo[l.item_id];
+  let body;
+  if (!info || info.status === "loading")
+    body = "<div class='dim'>Loading the layers…</div>";
+  else if (info.status === "err")
+    body = "<div class='dim'>The flat pattern's layers could not be listed" +
+      (info.err ? " (" + esc(info.err) + ")" : "") +
+      ". The nest uses the layers as drawn.</div>" +
+      "<div class='nc-row'><button class='small' id='ncLayerRetry'>Retry</button></div>";
+  else if (!info.layers.length)
+    body = "<div class='dim'>No layers with geometry.</div>";
+  else
+    body = info.layers.map((x, k) => {
+      const role = (l.layers && l.layers[x.layer]) || "auto";
+      const opt = "<option value='auto' " + (role === "auto" ? "selected" : "") + ">" +
+        "Auto (guesses " + x.auto + ")" + "</option>" +
+        NC_LAYER_ROLES.map(r =>
+          "<option value='" + r[0] + "'" + (role === r[0] ? " selected" : "") + ">" + r[1] + "</option>"
+        ).join("");
+      let html = "<div class='nc-layrow'><label><span class='layname'>" + esc(x.layer) + "</span>" +
+        "<select id='nc_layer_" + k + "' data-layer='" + esc(x.layer) + "'>" + opt + "</select></label></div>";
+      if (role === "blind"){
+        const d = l.layerDepths && l.layerDepths[x.layer] != null ? l.layerDepths[x.layer]
+          : (x.depth_mm != null ? x.depth_mm : "");
+        html += "<div class='nc-layrow nc-laydepth'><label>Blind depth, mm" +
+          "<input id='nc_layerdepth_" + k + "' type='number' min='0.001' step='0.001' value='" + d + "'></label></div>";
+      }
+      return html;
+    }).join("");
+  return "<div class='nc-layers' id='ncLayerBox'>" +
+    "<div class='nc-grouptitle'>Layers — what each is on this nest</div>" +
+    body +
+    "</div>";
+}
+function ncRefreshLayerBox(){
+  const l = NC.lines[NC.selPart];
+  const box = $("ncLayerBox");
+  if (!l || !box) return;
+  box.outerHTML = ncLayerBoxHtml(l);
+  ncBindLayers(l);
+}
+async function ncLoadLayers(l){
+  if (!l) return;
+  const id = l.item_id;
+  if (NC.layerInfo[id]) return;   // already loading or loaded
+  NC.layerInfo[id] = { status: "loading" };
+  let ok = true;
+  try {
+    const d = await api("GET", "/items/" + id + "/flat-pattern/layers");
+    ok = !!(NC.layerInfo[id] && NC.layerInfo[id].status === "loading");
+    if (ok) NC.layerInfo[id] = { status: "ok", layers: d.layers || [] };
+  } catch(e){
+    ok = !!(NC.layerInfo[id] && NC.layerInfo[id].status === "loading");
+    if (ok) NC.layerInfo[id] = { status: "err", err: e.message };
+  }
+  if (!ok) return;   // a newer fetch replaced this one; it will render
+  if (NC.lines[NC.selPart] === l) ncRefreshLayerBox();
+}
+function ncBindLayers(l){
+  const box = $("ncLayerBox");
+  if (!box) return;
+  box.querySelectorAll("select[data-layer]").forEach(sel => {
+    sel.onchange = () => {
+      if (!l.layers) l.layers = {};
+      if (sel.value === "auto") delete l.layers[sel.dataset.layer];
+      else l.layers[sel.dataset.layer] = sel.value;
+      ncRefreshLayerBox();   // shows/hides the blind depth input
+      ncFieldCheck();
+    };
+  });
+  box.querySelectorAll("input[type=number]").forEach(inp => {
+    inp.oninput = () => {
+      const k = inp.id.slice("nc_layerdepth_".length);
+      const sel = $("nc_layer_" + k);
+      if (!sel) return;
+      if (!l.layerDepths) l.layerDepths = {};
+      l.layerDepths[sel.dataset.layer] = ncParse(inp.value);
+    };
+  });
+  const retry = $("ncLayerRetry");
+  if (retry) retry.onclick = () => {
+    delete NC.layerInfo[l.item_id];
+    ncLoadLayers(l);
+  };
 }
 
 // True when a checked-in file name ends in ".dxf" (any case), the same test the
@@ -3352,6 +3902,7 @@ function ncPartParamsHtml(){
       "</div>" +
       "<div class='nc-row'><label>Grain direction<select id='nc_pgrain'>" + ncOpt(NC_PART_GRAIN, l.grain) + "</select></label></div>" +
       "<div class='nc-row'><label>Mirror<select id='nc_mirror'>" + ncOpt(NC_MIRROR, l.mirror_mode) + "</select></label></div>" +
+      ncLayerBoxHtml(l) +
       "<div class='nc-row'><label class='nc-check'><input id='nc_usebb' type='checkbox'" + (l.use_bounding_box?" checked":"") + "> Use bounding box (nest by the outer rectangle)</label></div>" +
       ncAdvisory("ncAdvPart",
         "<div class='nc-row2'>" +
@@ -3442,6 +3993,8 @@ function ncRebindParts(){
     });
   });
   ncBindParams();
+  // The selected line's layer list, if not fetched yet.
+  ncLoadLayers(NC.lines[NC.selPart]);
 }
 // The right-hand column: the selected line's options + the all-parts options.
 function ncBindParams(){
@@ -3533,9 +4086,16 @@ async function queueLaserNest(){
       !isFinite(num(sh.length)) || num(sh.length) <= 0))
     return toast("Sheet width and length must be positive numbers", "err");
   const mirrorMap = { original: [false, false], both: [false, true], mirror: [true, false] };
+  // A blind layer needs its depth: check every line before the request goes out.
+  for (const l of NC.lines){
+    const roles = ncLineRoles(l);
+    if (roles && roles.error)
+      return toast("Set a blind depth (mm) for layer " + roles.error + " on " + ncPartName(l.item_id), "err");
+  }
   const lines = NC.lines.map(l => {
     const mm = mirrorMap[l.mirror_mode] || [false, false];
-    return {
+    const roles = ncLineRoles(l);
+    const row = {
       item_id: l.item_id,
       quantity: Math.max(1, l.quantity | 0),
       mirror: mm[0], allow_mirror: mm[1],
@@ -3548,6 +4108,10 @@ async function queueLaserNest(){
       min_qty: l.min_qty | 0,
       filler_qty: l.filler_qty | 0,
     };
+    // Only when the line pins at least one layer's role; all-auto sends
+    // nothing and the nest keeps the name-based detection.
+    if (Array.isArray(roles)) row.layer_roles = roles;
+    return row;
   });
   // Lengths go in the panel's unit (`units`); a blank field goes as null and
   // the server uses its default (the field's placeholder).
@@ -3587,18 +4151,37 @@ async function queueLaserNest(){
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
     if (pre && pre.ok === false){
-      // Show each problem on its part line, and what to do, on the Parts tab.
-      NC.preflight = {};
-      (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
       const n = (pre.problems || []).length, msgs = [];
       if (n) msgs.push(n === 1 ? "One part line needs attention (marked below)." : n + " part lines need attention (marked below).");
       if (pre.mixed_material) msgs.push("The parts are different materials: nest each material separately.");
       if (pre.mixed_thickness) msgs.push("The parts are different thicknesses: nest each thickness separately.");
-      NC.preflightMsg = msgs.join(" ");
-      NC.busy = false; q.textContent = "Queue nest";
-      ncSwitchTab("parts");
-      ncRerenderParts();
-      return;
+      // Only materials or thicknesses differ, no part line is broken: that is
+      // the user's call, not an error — ask to nest them together anyway.
+      const mixedOnly = n === 0 && (pre.mixed_material || pre.mixed_thickness);
+      if (mixedOnly){
+        const reasons = [];
+        if (pre.mixed_material) reasons.push("materials");
+        if (pre.mixed_thickness) reasons.push("thicknesses");
+        if (!confirm("The selected parts have different " + reasons.join(" and ") +
+            ". Nest them in the same run anyway?")){
+          NC.preflight = {};
+          NC.preflightMsg = msgs.join(" ");
+          NC.busy = false; q.textContent = "Queue nest";
+          ncSwitchTab("parts");
+          ncRerenderParts();
+          return;
+        }
+        body.mixed_ok = true;
+      } else {
+        // Show each problem on its part line, and what to do, on the Parts tab.
+        NC.preflight = {};
+        (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
+        NC.preflightMsg = msgs.join(" ");
+        NC.busy = false; q.textContent = "Queue nest";
+        ncSwitchTab("parts");
+        ncRerenderParts();
+        return;
+      }
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();
@@ -3645,12 +4228,20 @@ function editNestAsNew(n, parts){
   NC.nestInCutouts = !!n.nest_in_cutouts;
   // Stored as a concrete unit; "mm" behaves like Auto (a file's own units win).
   NC.partUnit = n.default_part_unit === "in" ? "in" : "auto";
-  NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => ({
-    item_id: p.item_id, quantity: p.quantity,
-    mirror_mode: p.mirror ? "mirror" : (p.allow_mirror ? "both" : "original"),
-    grain: p.part_grain || "any", step_angle: p.step_angle || 90, priority: p.priority || 1,
-    label: p.label || "", use_bounding_box: !!p.use_bounding_box, common_edge: !!p.common_edge,
-    min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, pn: p.part_number }));
+  NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => {
+    const l = {
+      item_id: p.item_id, quantity: p.quantity,
+      mirror_mode: p.mirror ? "mirror" : (p.allow_mirror ? "both" : "original"),
+      grain: p.part_grain || "any", step_angle: p.step_angle || 90, priority: p.priority || 1,
+      label: p.label || "", use_bounding_box: !!p.use_bounding_box, common_edge: !!p.common_edge,
+      min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, pn: p.part_number,
+      layers: {}, layerDepths: {} };
+    (p.layer_roles || []).forEach(r => {
+      l.layers[r.layer] = r.role;
+      if (r.depth_mm != null) l.layerDepths[r.layer] = r.depth_mm;
+    });
+    return l;
+  });
   if (smDisp() === "in") ncConvertUnits("in");
   NC.active = true; NC.tab = "sheets"; NC.selPart = 0;
   go("laser-nests");
@@ -3907,6 +4498,12 @@ function lockSummary(lock){
     fmtTime(lock.acquired_at) + " · lock ends at " + clockTime(lock.lease_expires_at);
 }
 function lockHeldError(lock){
+  if (lock.user_id === myId()){
+    const e = new Error("You have this item checked out on " + (lock.workstation || "another computer") +
+      " (lock ends at " + clockTime(lock.lease_expires_at) + "). Open the item and choose Take over, then try again.");
+    e.lockHeld = true;
+    return e;
+  }
   const e = new Error(lockName(lock) + " has this item checked out (lock ends at " + clockTime(lock.lease_expires_at) +
     "). Ask them to check in or to choose Undo checkout, then try again.");
   e.lockHeld = true;
@@ -3931,21 +4528,22 @@ async function checkinPrecheck(itemId, base){
   const cur = await api("GET", "/items/" + itemId);
   const head = cur.head_version;
   if (head && base !== "head" && head.seq !== base) throw newerVersionError(head, base);
-  if (cur.lock && cur.lock.user_id !== myId()) throw lockHeldError(cur.lock);
+  if (cur.lock && (cur.lock.user_id !== myId() || (cur.lock.workstation && cur.lock.workstation !== location.hostname)))
+    throw lockHeldError(cur.lock);
   return cur;
 }
 // Turn the server's check-in refusals (409) into what happened and what to do next.
 async function checkinRefusal(itemId, e, base){
   if (e.status !== 409) return e;
-  const msg = String(e.message || "");
+  const msg = String(e.message || ""), reason = e.reason || "";
   try {
-    if (/stale base|no base version/.test(msg)){
+    if (reason === "stale_base" || /stale base|no base version/.test(msg)){
       const h = (await api("GET", "/items/" + itemId)).head_version;
       if (h) return newerVersionError(h, base);
-    } else if (/lock held by another user/.test(msg)){
+    } else if (reason === "held_elsewhere" || /locked by another user|lock held by another user/.test(msg)){
       const l = (await api("GET", "/items/" + itemId)).lock;
       if (l) return lockHeldError(l);
-    } else if (/no active checkout/.test(msg)){
+    } else if (reason === "not_checked_out" || /no active checkout/.test(msg)){
       return new Error("Your lock ended before the check-in finished. Check out again, then try again.");
     }
   } catch(_){ /* keep the server's own words below */ }
@@ -3960,11 +4558,11 @@ async function commitVersion(itemId, base, blob, fields){
   if (took) await api("POST", "/items/" + itemId + "/checkout", { workstation: location.hostname });
   try {
     const d = await api("POST", "/items/" + itemId + "/checkin",
-      Object.assign({ sha256: blob.sha256, size: blob.size_bytes, base_version: base }, fields));
+      Object.assign({ sha256: blob.sha256, size: blob.size_bytes, base_version: base, workstation: location.hostname }, fields));
     ALLITEMS = []; ALLITEMS_AT = 0;
     return { version: d.version, cur };
   } catch(e){
-    if (took) await api("DELETE", "/items/" + itemId + "/checkout").catch(() => {});
+    if (took) await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery()).catch(() => {});
     throw await checkinRefusal(itemId, e, base);
   }
 }
@@ -4374,8 +4972,9 @@ function apprMiniTable(list){
 const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
   "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
   "onshape.import":"Onshape import" };
-// Job states in words. "dead" is a job that failed on its last attempt.
-const JOB_STATES = { dead:"Failed, no retries left" };
+// Job states in words. "dead" is a job that failed on its last attempt;
+// "cancelled" is one the org ended (queued or running).
+const JOB_STATES = { dead:"Failed, no retries left", cancelled:"Ended" };
 function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || humanize(s); }
 function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
 const JOB_NAMES = {
@@ -4439,10 +5038,14 @@ function taskDropHtml(jobs){
     return "<p class='dim taskempty'>Nothing is running or waiting.</p>" + foot;
   const row = j => {
     const known = typeof j.progress === "number";
-    return "<div class='taskrow'><div class='taskhd'><span>" + esc(jobName(j)) + "</span>" +
-      "<span class='dim'>" + (j.status === "queued" ? "Queued" : (known ? j.progress + "%" : "Running")) + "</span></div>" +
+    const ending = j.status === "running" && j.cancel_requested;
+    const state = j.status === "queued" ? "Queued" : (ending ? "Ending…" : (known ? j.progress + "%" : "Running"));
+    const endBtn = isRole("editor")
+      ? "<button class='small taskend' data-jend='" + esc(j.id) + "' title='End this task'>End</button>" : "";
+    return "<div class='taskrow'><div class='taskhd'><span><span>" + esc(jobName(j)) + "</span>" +
+      " <span class='dim'>" + state + "</span></span>" + endBtn + "</div>" +
       (jobDetail(j) ? "<div class='dim tasksub'>" + esc(jobDetail(j)) + "</div>" : "") +
-      (j.status === "running" ? progressBarHtml(known ? j.progress : 0, !known, true) : "") +
+      (j.status === "running" && !ending ? progressBarHtml(known ? j.progress : 0, !known, true) : "") +
       "</div>";
   };
   let html = "";
@@ -4454,6 +5057,7 @@ function jobProgressHtml(j){
   if (!j) return "";
   if (j.status === "queued") return "<span class='dim'>Queued</span>";
   if (j.status === "failed" || j.status === "dead") return "<span class='dim'>Stopped</span>";
+  if (j.status === "cancelled") return "<span class='dim'>Ended</span>";
   if (j.status === "done") return progressBarHtml(100, false, false);
   const known = typeof j.progress === "number";
   return progressBarHtml(known ? j.progress : 0, !known, false) +
@@ -4462,16 +5066,39 @@ function jobProgressHtml(j){
 function jobsTable(list){
   if (!list.length) return "<div class='empty'>No background jobs.</div>";
   const stat = s => s === "done" ? "done" : (s === "failed" || s === "dead" ? "failed" :
-    (s === "queued" || s === "pending" ? "pending" : "active"));
-  return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th></tr></thead><tbody>" +
+    (s === "cancelled" ? "cancelled" :
+    (s === "queued" || s === "pending" ? "pending" : "active")));
+  const endBtn = j => (j.status === "queued" || j.status === "running") && isRole("editor")
+    ? "<button class='small' data-jend='" + esc(j.id) + "' title='End this task'>End</button>" : "";
+  return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th><th></th></tr></thead><tbody>" +
     list.map(j => "<tr data-jid='" + esc(j.id) + "'><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
       "<td><span class='jobstat " + stat(j.status) + "'>" + esc(jobStateLabel(j.status)) + "</span></td>" +
       "<td>" + jobProgressHtml(j) + "</td>" +
       "<td class='muted'>" + j.attempts + "/" + j.max_attempts + "</td>" +
       "<td class='muted'>" + fmtTime(j.created_at) + "</td>" +
       "<td class='dim mono' style='max-width:170px;overflow:hidden;text-overflow:ellipsis' title='" + esc(j.last_error || "") + "'>" +
-      esc(j.last_error || "") + "</td></tr>").join("") +
+      esc(j.last_error || "") + "</td>" +
+      "<td style='white-space:nowrap'>" + endBtn(j) + "</td></tr>").join("") +
     "</tbody></table>";
+}
+// End a queued or running task: queued tasks settle at once, and the worker
+// kills a running task's process within a second of the request.
+async function endJob(id, btn){
+  if (!ME || !TOKEN || !id) return;
+  if (btn) btn.disabled = true;
+  if (!confirm("End this task? Running work is stopped where it is; queued work does not start.")) {
+    if (btn) btn.disabled = false;
+    return;
+  }
+  try {
+    await api("POST", "/jobs/" + id + "/cancel");
+    toast("Task ended.", "ok", 4000);
+  } catch(e){
+    toast("Could not end the task: " + e.message, "err", 6000);
+    if (btn) btn.disabled = false;
+    return;
+  }
+  refreshTasks();
 }
 // Header task menu. Polled with fetch so a stale sign-in does not open the
 // sign-in dialog on its own; live job events refresh it as well.
@@ -4790,8 +5417,12 @@ async function viewItems(v){
         "<button id='inext' class='small'" + (ROUTE._page >= pages ? " disabled" : "") + ">Next →</button>"
         : "") +
     "</div>" +
+    "<div id='idispwrap'></div>" +
     "<div id='itwrap'></div>";
   const wrap = $("itwrap");
+  const P = loadItemsView();
+  if (!(ROUTE._gshut instanceof Set)) ROUTE._gshut = new Set();
+  let folderPath = null;
   const bulkBar = () => {
     const n = ROUTE._sel.size;
     if (!n) return "";
@@ -4807,7 +5438,17 @@ async function viewItems(v){
       (ROUTE._lsort === "_name" ? "name" : "owner") + " within this page only (page " + ROUTE._page +
       " of " + pages + ").</div>" : "";
     const sort = ROUTE._lsort ? { key:ROUTE._lsort, dir:ROUTE._ldir } : { key:ROUTE._sort, dir:ROUTE._dir };
-    wrap.innerHTML = bulkBar() + note + (list.length ? itemsTable(list, true, ROUTE._sel, sort) :
+    const hide = new Set(P.hide);
+    const body = part => P.view === "details" ? itemsTable(part, true, ROUTE._sel, sort, hide)
+      : itemsTiles(part, ROUTE._sel, P.view);
+    const groups = groupItems(list, P.group, folderPath);
+    const grouped = P.group === "none" ? body(list) : (pages > 1 ?
+      "<div class='dim' style='margin:4px 0'>Grouped within this page only (page " + ROUTE._page + " of " + pages + ").</div>" : "") +
+      groups.map(g => "<details class='igrp'" + (ROUTE._gshut.has(g.label) ? "" : " open") + " data-g='" + esc(g.label) + "'>" +
+        "<summary><b>" + esc(g.label) + "</b> <span class='dim'>" + g.items.length + "</span></summary>" +
+        body(g.items) + "</details>").join("");
+    wrap.className = "isz-" + P.size + " iv-" + P.view;
+    wrap.innerHTML = bulkBar() + note + (list.length ? grouped :
       emptyState("ic-items", "No items match",
         "Upload a file into a project, or widen the kind, category or text filters.",
         "<div><button class='cta' id='iproj'>Open projects</button></div>"));
@@ -4815,6 +5456,9 @@ async function viewItems(v){
     const bf = $("bsmflat"); if (bf) bf.onclick = () => exportFlatPatterns([...ROUTE._sel]);
     const bl = $("blast"); if (bl) bl.onclick = () => openLaserNestDialog([...ROUTE._sel]);
     const bc = $("bsmclear"); if (bc) bc.onclick = () => { ROUTE._sel.clear(); fill(shown()); };
+    wrap.querySelectorAll("details.igrp").forEach(d => d.addEventListener("toggle", () => {
+      if (d.open) ROUTE._gshut.delete(d.dataset.g); else ROUTE._gshut.add(d.dataset.g);
+    }));
     wireItemTable(wrap, {
       onSort: k => {
         if (k === "_name" || k === "owner_name"){
@@ -4839,6 +5483,30 @@ async function viewItems(v){
     if (ROUTE._lsort) list = sortItems(list, ROUTE._lsort, ROUTE._ldir || "asc");
     return list;
   };
+  const drawDisplay = () => {
+    const box = $("idispwrap");
+    if (!box) return;
+    const wasOpen = !!box.querySelector("details.icols[open]");
+    box.innerHTML = itemsDisplayBar(P);
+    if (wasOpen){ const d = box.querySelector("details.icols"); if (d) d.open = true; }
+    const changed = async () => {
+      saveItemsView(P);
+      if (P.group === "folder" && !folderPath) folderPath = await itemsFolderPaths(loaded);
+      await keepFocus(box, async () => drawDisplay());
+      await fill(shown());
+    };
+    box.querySelectorAll("[data-iv]").forEach(b => b.onclick = () => { P.view = b.dataset.iv; changed(); });
+    box.querySelectorAll("[data-isz]").forEach(b => b.onclick = () => { P.size = b.dataset.isz; changed(); });
+    $("igroup").onchange = e => { P.group = e.target.value; changed(); };
+    box.querySelectorAll("[data-icol]").forEach(cb => cb.onchange = () => {
+      const k = cb.dataset.icol;
+      P.hide = cb.checked ? P.hide.filter(x => x !== k) : P.hide.concat(k);
+      changed();
+    });
+  };
+  if (P.group === "folder") folderPath = await itemsFolderPaths(loaded);
+  if (ROUTE.name !== "items" || routeToHash() !== asked) return;
+  drawDisplay();
   await fill(shown());
   $("isort").value = ROUTE._sort;
   $("idir").value = ROUTE._dir;
@@ -5453,6 +6121,130 @@ function mfgStepper(status){
      i === idx ? "<span class='s active' aria-current='step'>" : "<span class='s queued'>") +
     MFG_STEP_LABEL[s] + "</span>").join("<span class='dim'>›</span>") + "</div>";
 }
+// The note field of the NC program release and withdrawal dialogs. The note is optional.
+function ncNoteField(value){
+  return { id:"note", label:"Note", type:"textarea", placeholder:"Optional", value: value || "" };
+}
+// The release dialog asks for an optional note and sends { note }. When the server answers 409
+// with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
+// message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
+// nothing. Resolves true when the program was released, false when the user cancelled. The
+// optional program names its failed checks in the second dialog.
+async function releaseNcProgramFlow(send, program){
+  let note = "";
+  const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
+    onSubmit: async v => {
+      note = v.note || "";
+      try { await send({ note }); return { released:true }; }
+      catch(e){ if (e.reason === "needs_acknowledge") return { message: e.message }; throw e; }
+    } });
+  if (first === null) return false;
+  if (first.released) return true;
+  const again = await openModal("Release anyway?", [ncNoteField(note)],
+    { label:"Release anyway", busyLabel:"Releasing…",
+      onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
+  return again !== null;
+}
+// The release log of one NC program. Each event shows the action, the user, the time and the note.
+function ncReleaseHistoryHTML(releases){
+  if (!releases.length) return "<p class='muted'>No release events yet.</p>";
+  const action = { released:"Released", withdrawn:"Withdrawn" };
+  return "<ol>" + releases.map(r =>
+    "<li><strong>" + esc(action[r.action] || r.action) + "</strong> · " + esc(r.by_name || "Removed user") +
+    " · " + esc(fmtTime(r.at)) +
+    (r.note ? "<div class='dim' style='white-space:pre-line'>" + esc(r.note) + "</div>" : "") + "</li>").join("") + "</ol>";
+}
+// The shop-floor buttons on an NC program row. Download needs a released program with a file.
+// Pulls needs the editor role. Inputs is for every signed-in user.
+function ncFileButtons(p, canEdit){
+  return (p.released && p.gcode_sha256 ? "<button class='small' data-ncd='" + esc(p.id) + "'>Download</button> " : "") +
+    "<button class='small' data-nci='" + esc(p.id) + "'>Inputs</button> " +
+    (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
+    (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
+}
+// The failed checks of an NC program: the check name and its detail. Empty when none failed.
+// Every server text is escaped.
+function ncFailedChecksHTML(checks){
+  const failed = (Array.isArray(checks) ? checks : []).filter(c => !c.passed);
+  if (!failed.length) return "";
+  return "<ul class='dim'>" + failed.map(c => "<li><span class='mono'>" + esc(String(c.name || "")) + "</span>" +
+    (c.detail ? " · " + esc(String(c.detail)).replace(/\n/g, "<br>") : "") + "</li>").join("") + "</ul>";
+}
+// The generator, its version, the warning count and the checks of an NC program row. Empty when
+// none is set. A failed check shows its count and its names. When every check passed, it says so.
+function ncProvenanceHTML(p){
+  const parts = [];
+  if (p.generator) parts.push(esc(p.generator) + (p.generator_version ? " " + esc(p.generator_version) : ""));
+  const n = (p.warnings || []).length;
+  if (n) parts.push("<span class='state outdated'>" + n + (n === 1 ? " warning" : " warnings") + "</span>");
+  const checks = Array.isArray(p.checks) ? p.checks : [];
+  const failed = checks.filter(c => !c.passed).length;
+  if (failed) parts.push("<span class='state outdated'>" + failed + (failed === 1 ? " failed check" : " failed checks") + "</span>");
+  else if (checks.length) parts.push("All " + checks.length + " checks passed");
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" + ncFailedChecksHTML(checks) : "";
+}
+// The inputs of an NC program: role, item, version number, short digest, and a mark for a newer
+// version. nameOf gives the item's name for an item id. Every server text is escaped.
+function ncInputsHTML(inputs, nameOf){
+  if (!inputs.length) return "<p class='muted'>No inputs recorded.</p>";
+  return "<table><thead><tr><th>Role</th><th>Item</th><th>Version</th><th>Digest</th><th></th></tr></thead><tbody>" +
+    inputs.map(i => "<tr>" +
+      "<td>" + esc(i.role) + "</td>" +
+      "<td>" + esc(nameOf(i.item_id)) + "</td>" +
+      "<td class='muted'>" + (i.version_seq == null ? "—" : "v" + esc(String(i.version_seq))) + "</td>" +
+      "<td class='mono muted'>" + esc(String(i.sha256 || "").slice(0, 12)) + "</td>" +
+      "<td>" + (i.outdated ? "<span class='state outdated'>Newer version</span>" : "") + "</td>" +
+      "</tr>").join("") + "</tbody></table>";
+}
+// The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
+// the note and the changed lines with their marks. Every server text is escaped.
+// The computer, the user on it, the file name and the file time of a floor edit. Only the parts
+// that the client sent are shown.
+function ncFloorEditOriginHTML(e){
+  const parts = [];
+  if (e.workstation) parts.push("Computer " + esc(e.workstation));
+  if (e.os_user) parts.push("User " + esc(e.os_user));
+  if (e.file_name) parts.push("File " + esc(e.file_name));
+  if (e.file_modified_at) parts.push("File time " + esc(fmtTime(e.file_modified_at)));
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+}
+function ncFloorEditsHTML(edits){
+  if (!edits.length) return "<p class='muted'>No floor edits yet.</p>";
+  return "<ol>" + edits.map(e =>
+    "<li><strong>" + esc(fmtTime(e.noticed_at)) + "</strong> · " + esc(e.recorded_by_name || "Removed user") +
+    " · <span class='mono'>" + esc(String(e.sha256_after || "").slice(0, 12)) + "</span>" +
+    " · " + esc(String(e.lines_added ?? "?")) + " added, " + esc(String(e.lines_removed ?? "?")) + " removed" +
+    ncFloorEditOriginHTML(e) +
+    (e.note ? "<div class='dim' style='white-space:pre-line'>" + esc(e.note) + "</div>" : "") +
+    (Array.isArray(e.lines) && e.lines.length
+      ? "<pre class='mono' style='white-space:pre-wrap'>" +
+        e.lines.map(l => esc(String(l.op)) + " " + esc(String(l.at)) + " " + esc(String(l.text))).join("\n") + "</pre>"
+      : "<div class='dim'>The changed lines were not listed.</div>") +
+    "</li>").join("") + "</ol>";
+}
+// The pull log of an NC program: who, when, and the first 12 characters of the digest.
+function ncPullsHTML(pulls){
+  if (!pulls.length) return "<p class='muted'>No downloads yet.</p>";
+  return "<ol>" + pulls.map(p =>
+    "<li><strong>" + esc(p.by_name || "Removed user") + "</strong> · " + esc(fmtTime(p.at)) +
+    " · <span class='mono'>" + esc(String(p.sha256 || "").slice(0, 12)) + "</span></li>").join("") + "</ol>";
+}
+// Save the G-code file of an NC program under the name the server sends in content-disposition.
+async function downloadNcProgramFile(id){
+  try {
+    const r = await fetch("/nc-programs/" + encodeURIComponent(id) + "/file",
+      { headers: { "Authorization": "Bearer " + TOKEN } });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const m = /filename="([^"]*)"/.exec(r.headers.get("content-disposition") || "");
+    const name = m ? m[1] : id + ".nc";
+    const u = URL.createObjectURL(await r.blob());
+    const a = document.createElement("a");
+    a.href = u; a.download = name; document.body.appendChild(a);
+    a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 10000);
+  } catch(e){ toast("Download: " + e.message, "err"); }
+}
 async function viewMfg(v){
   if (!PROJECTS.length) await loadCommon();
   const [dash, ncd, jbd, prd, ind, md] = await Promise.all([
@@ -5479,6 +6271,7 @@ async function viewMfg(v){
   const ncItem = {}, jobItem = {};
   for (const p of ncs) ncItem[p.id] = p.item_id;
   for (const j of jobs) jobItem[j.id] = j.item_id || ncItem[j.nc_program_id];
+  const canEditMfg = isRole("editor");
   v.innerHTML =
     "<div class='head'><h2>Manufacturing</h2>" +
     "<span class='dim muted'>" + (dash.items || []).length + " item(s) in the manufacturing pipeline · " +
@@ -5505,9 +6298,13 @@ async function viewMfg(v){
           "<span class='dim'>Not released</span>") +
           (p.outdated ? " <span class='state outdated' title='Someone checked in a design change after this NC program'>Outdated</span>" : "") +
         "</td>" +
-        "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + "</td>" +
+        "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + ncProvenanceHTML(p) + "</td>" +
         "<td class='muted'>" + fmtTime(p.created_at) + "</td>" +
-        "<td>" + (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button>" : "") + "</td>" +
+        "<td style='white-space:nowrap'>" +
+          (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button> " : "") +
+          (p.released && canEditMfg ? "<button class='small' data-ncw='" + p.id + "'>Withdraw</button> " : "") +
+          ncFileButtons(p, canEditMfg) + "<button class='small' data-nch='" + p.id + "'>History</button>" +
+        "</td>" +
         "</tr>").join("") + "</tbody></table>" :
       "<div class='empty'>No NC programs yet.</div>") +
     "</div>" +
@@ -5570,8 +6367,45 @@ async function viewMfg(v){
   const STEP = { in_progress:["Starting…", "Could not start the job"], printing:["Starting…", "Could not start the print"],
     done:["Saving…", "Could not mark it done"], rework:["Saving…", "Could not send it for rework"] };
   const step = to => STEP[to] || ["Saving…", "Could not change the status"];
-  v.querySelectorAll("[data-ncr]").forEach(b => act(b, "Releasing…",
-    () => api("POST", "/nc-programs/" + b.dataset.ncr + "/release"), "Could not release the NC program"));
+  v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
+    if (b.disabled) return;
+    const program = ncs.find(n => n.id === b.dataset.ncr) || {};
+    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
+    catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
+    if (b.disabled) return;
+    const done = await openModal("Withdraw NC program", [ncNoteField("")], { label:"Withdraw", busyLabel:"Withdrawing…",
+      onSubmit: v => api("POST", "/nc-programs/" + b.dataset.ncw + "/withdraw", { note: v.note || "" }) });
+    if (done !== null) render(false);
+  }));
+  v.querySelectorAll("[data-nch]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nch + "/releases");
+      await openModal("Release history", [], { label:"Close" }, ncReleaseHistoryHTML(d.releases || []));
+    } catch(e){ toast("Could not load the history: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-ncd]").forEach(b => b.addEventListener("click", () => downloadNcProgramFile(b.dataset.ncd)));
+  v.querySelectorAll("[data-nfe]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nfe + "/floor-edits");
+      await openModal("Floor edits", [], { label:"Close" }, ncFloorEditsHTML(d.floor_edits || []));
+    } catch(e){ toast("Could not load the floor edits: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-nci]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nci + "/inputs");
+      const names = await itemsById((d.inputs || []).map(i => i.item_id));
+      const nameOf = id => names[id] ? itemName(names[id]) : "item " + String(id || "").slice(0, 8);
+      await openModal("Inputs", [], { label:"Close" }, ncInputsHTML(d.inputs || [], nameOf));
+    } catch(e){ toast("Could not load the inputs: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-ncl]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.ncl + "/pulls");
+      await openModal("Pulls", [], { label:"Close" }, ncPullsHTML(d.pulls || []));
+    } catch(e){ toast("Could not load the pulls: " + e.message, "err"); }
+  }));
   v.querySelectorAll("[data-ps]").forEach(b => act(b, step(b.dataset.to)[0],
     () => api("POST", "/production-jobs/" + b.dataset.ps + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
   v.querySelectorAll("[data-pjs]").forEach(b => act(b, step(b.dataset.to)[0],
@@ -6102,23 +6936,26 @@ function wireGpuPicker(root, canEdit){
 }
 
 // ── administration ──────────────────────────────────────────────────────
-function usersTable(list){
+function usersTable(list, ssoOn){
   if (!list.length) return "<div class='empty'>No users.</div>";
-  return "<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Since</th><th></th></tr></thead><tbody>" +
+  return "<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Sign-in</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(u => "<tr>" +
       "<td><span style='display:inline-flex;gap:8px;align-items:center'>" + userAv(u, !u.active) +
         "<span>" + esc(u.display_name || "—") + "</span></span></td>" +
       "<td class='mono'>" + esc(u.email) + "</td>" +
       "<td>" + esc(u.role) + (u.is_host_admin ? " <span class='dim'>· host admin</span>" : "") + "</td>" +
       "<td class='muted'>" + (u.active ? "Active" : "Disabled") + "</td>" +
+      "<td>" + ssoSignInCell(u) + "</td>" +
        "<td class='muted'>" + String(u.created_at || "").slice(0, 10) + "</td>" +
         "<td style='white-space:nowrap'><button class='small' data-edit='" + u.id + "'" + hostLock(u) + ">edit</button> " +
-        "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " +
+        (userPasswordAllowed(u) ? "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " : "") +
+        (userPasswordAllowed(u) ? "<button class='small' data-link='" + u.id + "'" + hostLock(u) + " title='A one-time link to choose a password'>link</button> " : "") +
+        "<button class='small' data-unlock='" + u.id + "'" + hostLock(u) + " title='Clear failed sign-ins and any wait or hold'>unlock</button> " +
         "<button class='small' data-tok='" + u.id + "'" + hostLock(u) + ">＋ token</button> " +
         "<button class='small' data-active='" + u.id + "'" + hostLock(u) + ">" + (u.active ? "Disable" : "Enable") + "</button>" +
         (isHostAdmin() && u.active && u.role === "admin"
           ? " <button class='small' data-hostadm='" + u.id + "'>" + (u.is_host_admin ? "Revoke host admin" : "Make host admin") + "</button>"
-          : "") + "</td>" +
+          : "") + ssoButtons(u, ssoOn) + "</td>" +
        "</tr>").join("") + "</tbody></table>" +
     (list.some(u => hostLock(u)) ? "<p class='dim'>Only a host admin can change a host admin's account.</p>" : "");
 }
@@ -6189,18 +7026,23 @@ function roleOptions(){
     { value:"admin", label:"Admin: also manages users and settings" }
   ];
 }
+// The least password length the server takes (`password_min_length` from /me, /auth/login or
+// /auth/password-link/check). 4 until the server says otherwise.
+function pwMin(){ return (ME && ME.password_min_length) || 4; }
 async function addUser(){
-  const f = await openModal("Add user", [
+  // With SSO on, a new staff account signs in with the company account: the form has no password field.
+  const fields = [
     { id:"email", label:"Email", required:true, placeholder:"name@company.com", type:"text" },
     { id:"display_name", label:"Display name", placeholder:"e.g. Jane" },
     { id:"role", label:"Role", type:"select",
-      options:roleOptions(), value:"editor" },
-    { id:"password", label:"Password (min 4 characters)", required:true, type:"password" }
-  ], { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
-    await api("POST", "/users", {
-      email: f.email, display_name: f.display_name || null, role: f.role, password: f.password
-    });
-  } });
+      options:roleOptions(), value:"editor" }
+  ];
+  if (!SSO_ON) fields.push({ id:"password", label:"Password (at least " + pwMin() + " characters)", required:true, type:"password" });
+  const f = await openModal("Add user", fields, { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
+    const body = { email: f.email, display_name: f.display_name || null, role: f.role };
+    if (!SSO_ON) body.password = f.password;
+    await api("POST", "/users", body);
+  } }, SSO_ON ? SSO_STAFF_NOTE : undefined);
   if (!f) return;
   toast("User “" + f.email + "” added", "ok");
   render(false);
@@ -6223,10 +7065,11 @@ async function inviteUser(){
        if (!made) throw e;
        return { email, made, err: e };
      }
-   } });
+   } }, SSO_ON ? SSO_STAFF_NOTE : undefined);
   if (!r) return;
   render(false);
   if (r.made) await inviteMailFailed(r.email, r.err, r.made);
+  else if (SSO_ON) toast("Invite emailed to " + r.email + ": they sign in with the company account", "ok", 7000);
   else toast("Invite emailed to " + r.email, "ok");
 }
 // Read the user list rather than the error text to learn whether the account exists.
@@ -6236,11 +7079,15 @@ async function findUserByEmail(email){
     .catch(() => null);
 }
 async function inviteMailFailed(email, err, user){
-  const ok = await openModal("Invite email not sent", [], "Reset password",
+  if (user && !userPasswordAllowed(user)){
+    await openModal("Invite email not sent", [], "Close",
+      "<p><b>" + esc(email) + "</b> was added, but the notice email failed: " + esc(err.detail || err.message) + "</p>" +
+      "<p>They sign in with the company account, so they need no password. Fix the mail settings, then tell them to sign in at the portal.</p>");
+    return;
+  }
+  await openModal("Invite email not sent", [], "Close",
     "<p><b>" + esc(email) + "</b> was added, but the invite email failed: " + esc(err.detail || err.message) + "</p>" +
-    "<p>They cannot sign in yet. Reset their password and share it with them, or fix the mail settings " +
-    "and reset it later.</p>");
-  if (ok) await resetPassword(user);
+    "<p>They cannot sign in yet. Fix the mail settings, then send a new link from Administration.</p>");
 }
 
 async function editUser(u){
@@ -6275,6 +7122,14 @@ async function toggleHostAdmin(u){
   if (!grant && self) ME.host_admin = false;
   render(false);
 }
+// Admin: clear a user's failed sign-ins and any wait or hold.
+async function unlockSignIn(u){
+  const who = u.display_name || u.email;
+  try {
+    const r = await api("DELETE", "/users/" + u.id + "/sign-in-lock");
+    toast(r && r.cleared ? "Sign-in unlocked for " + who : "No failed sign-ins for " + who, "ok");
+  } catch(e){ toast("Unlock: " + e.message, "err"); }
+}
 async function toggleUserActive(u){
   const active = !u.active;
   if (!active && !confirm("Disable account for " + u.email + "? Sign-in and existing API tokens will be blocked until the account is enabled again." +
@@ -6306,7 +7161,7 @@ function showUserMenu(ev){
   if (!m.classList.contains("hidden") && m._trigger === trigger){ hideKebab(); return; }
   hideCtx();
   const entries = ME && ME.user ? [
-    { label: "Change password", act: () => changePassword() },
+    ...(myPasswordAllowed() ? [{ label: "Change password", act: () => changePassword() }] : []),
     { label: "Change appearance", act: () => {
       if ($("sidebar").classList.contains("open")) setNavDrawer(false, document, false);
       go("settings"); } },
@@ -6339,7 +7194,7 @@ async function changePassword(){
   if (!ME.user) return;
   const f = await openModal("Change password: " + myName(), [
     { id:"current", label:"Current password", required:true, type:"password" },
-    { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
+    { id:"new", label:"New password (at least " + pwMin() + " characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
   ], { label:"Change password", busyLabel:"Changing…", onSubmit: async f => {
     if (f.new !== f.confirm)
@@ -6413,7 +7268,7 @@ async function resetPassword(u){
       await api("POST", "/users/" + u.id + "/password", { password: pw });
       return { pw };
     } },
-    secretFieldHTML("rp-new", "New password (at least 4 characters)", genPassword(), true) +
+    secretFieldHTML("rp-new", "New password (at least " + pwMin() + " characters)", genPassword(), true) +
     "<p class='dim'>A password was generated for you. You can type your own instead.</p>");
   field = $("rp-new");
   wireSecretField(field, $("rp-new-show"), $("rp-new-copy"));
@@ -6426,6 +7281,66 @@ async function resetPassword(u){
   wireSecretField($("rp-done"), $("rp-done-show"), $("rp-done-copy"));
   await done;
 }
+// ── one-time password links ─────────────────────────────────────────────
+// The token is in the address fragment (#pw=...). Browsers don't send the fragment to the server.
+// It is taken out of the address at once, before the hash router reads the address.
+function takePasswordLinkToken(){
+  const h = location.hash || "";
+  if (!h.startsWith("#pw=")) return null;
+  history.replaceState(null, "", location.pathname + location.search);
+  try { return decodeURIComponent(h.slice(4)); } catch(e){ return h.slice(4); }
+}
+async function linkPost(path, body){
+  const r = await fetch(path, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok){
+    const err = new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    err.code = d.error ? d.error.code : undefined;
+    throw err;
+  }
+  return d;
+}
+// Choose a password with a link: first whose link it is, then the password. The server checks the
+// password before it uses the link. Nobody is signed in: the person signs in with the new password.
+async function passwordLinkPage(token){
+  let info;
+  try { info = await linkPost("/auth/password-link/check", { token }); }
+  catch(e){ toast(e.message, "err", 12000); return "unusable"; }
+  for (;;){
+    const f = await openModal((info.purpose === "invite" ? "Welcome: choose your password" : "Choose a new password") + " for " + info.email, [
+      { id:"new", label:"New password (at least " + (info.password_min_length || 4) + " characters)", required:true, type:"password" },
+      { id:"confirm", label:"Confirm new password", required:true, type:"password" }
+    ], "Set password");
+    if (!f) return "cancelled";
+    if (f.new !== f.confirm){ toast("The passwords don't match", "err"); continue; }
+    try {
+      await linkPost("/auth/password-link", { token, password: f.new });
+      toast("Password set. Sign in with it.", "ok", 8000);
+      const em = $("login_email"); if (em) em.value = info.email;
+      return "set";
+    } catch(e){
+      toast(e.message, "err", 10000);
+      if (e.code === "link_unusable") return "unusable";
+    }
+  }
+}
+// Admin: a one-time link for a user to choose a password. It is mailed, or shown to pass on by hand.
+async function passwordLink(u){
+  const who = u.display_name || u.email;
+  const f = await openModal("Password link for " + who, [
+    { id:"how", label:"How", type:"select", value:"send", options:[
+      { value:"send", label:"Email it to " + u.email },
+      { value:"show", label:"Show it here, to pass on yourself" }] }
+  ], "Make link");
+  if (!f) return;
+  try {
+    const r = await api("POST", "/users/" + u.id + "/password-link", { send: f.how === "send" });
+    if (r.link) await openModal("One-time link for " + who, [
+      { id:"link", label:"Works once, until " + fmtDate(r.expires_at) + ". Making another voids it.", value:r.link }], "Done");
+    else toast("Link emailed to " + u.email + ". It works until " + fmtDate(r.expires_at), "ok", 7000);
+  } catch(e){ toast("Password link: " + e.message, "err", 8000); }
+}
+
 // ── system (server + bundled SolidCraft CLI + infrastructure) ────────────
 function fmtUptime(sec){
   if (sec == null) return "—";
@@ -6719,6 +7634,278 @@ function guardUnsavedEdits(){
 }
 // Run one section's save with a busy button; say "Saved" only when nothing was typed
 // while the request ran. Resolves to the server's answer, or null on failure.
+// The refusals about the settings key or a saved secret. They show under the mail form, not as a toast.
+const KEY_REFUSALS = ["settings_key_not_set", "settings_key_broken", "settings_secret_unreadable",
+  "mail_account_mismatch", "mail_identity_missing", "mail_reconnect_needed"];
+const keyRefusal = e => !!e && KEY_REFUSALS.includes(e.reason);
+// The one warning line for the mail card. The settings key comes first, then the saved secrets.
+function mailWarning(mail){
+  const key = mail.secrets_key;
+  if (key === "broken") return "The settings key file is missing or not valid. Restore it, then restart the server.";
+  if (key === "not_set" && (mail.password_state === "unreadable" || mail.jmap_token_state === "unreadable"))
+    return "A saved password or token cannot be opened, because no settings key is set. Set PDM_SETTINGS_KEY_FILE to the key that sealed it, then restart the server.";
+  if (key === "not_set" && mail.secrets_plain) return "Secrets are stored without encryption. Set PDM_SETTINGS_KEY_FILE to seal them.";
+  if (key === "ready" && (mail.password_state === "unreadable" || mail.jmap_token_state === "unreadable"))
+    return "A saved password or token does not open with this settings key. Restore the old key file and restart the server, or enter the password or token again.";
+  return "";
+}
+// The warning banner, or nothing. The save handler redraws it from the saved settings.
+function mailWarnHTML(text){
+  return text ? "<div class='banner' id='mail-warn' role='status'><span style='flex:1 1 16rem'>" + esc(text) + "</span></div>" : "";
+}
+// ── Mail card and sign-in ───────────────────────────────────────────────
+// The send modes of the mail card. A signed-in Google account sends through the Gmail API.
+const MAIL_MODES = [["smtp","SMTP"],["gmail_api","Gmail API (Google Workspace)"],["gmail_signed_in","Google account (signed in)"],["jmap","JMAP"]];
+// The answer of the mail connect step, shown once on the Settings page. The state the page reads next.
+let MAIL_NOTE = "", MAIL_ANSWER = null;
+// A signed-in Google account and JMAP with OpenID Connect need one browser sign-in by an admin.
+function mailNeedsConnection(mode, auth){ return mode === "gmail_signed_in" || (mode === "jmap" && auth === "oidc"); }
+// The connection line. A token is never shown. The server sends the account email and the status.
+function mailOAuthStatus(o){
+  if (!o || !o.connected) return "Not connected";
+  return o.status === "reconnect" ? "Reconnect needed" : "Connected as " + (o.account_email || "");
+}
+// The callback address, the connection line and the two buttons. Only this part is redrawn.
+function mailOAuthStatusHTML(mail, canEdit){
+  const o = mail.oauth || {}, cb = o.callback_url;
+  return "<div class='modal-field'><label for='mail-oauth-callback'>Callback address</label>" +
+    (cb ? "<input id='mail-oauth-callback' readonly value='" + esc(cb) + "'>"
+      : "<p class='dim' id='mail-oauth-callback-note'>Set PDM_PUBLIC_URL on the server to connect a mailbox.</p>") +
+    "</div><p class='dim' id='mail-oauth-state'>" + esc(mailOAuthStatus(o)) + "</p>" +
+    (canEdit ? "<div class='row'><button id='mail-oauth-connect'>Connect mailbox</button>" +
+      "<button id='mail-oauth-disconnect'" + (o.connected ? "" : " disabled") + ">Disconnect mailbox</button></div>" : "");
+}
+// The client fields of the connect block, then the status part. The client secret is write-only.
+function mailOAuthHTML(mail, canEdit){
+  return "<div class='grid2'>" +
+    setInput("mail-oauth-client-id", "Client ID", mail.oauth_client_id || "", { canEdit }) +
+    setInput("mail-oauth-secret", "Client secret", "", { canEdit, type:"password",
+      hint: secretHint(mail.oauth_client_secret_set) }) +
+    "</div><div id='mail-oauth-status'>" + mailOAuthStatusHTML(mail, canEdit) + "</div>";
+}
+// The mail card: the send mode and its fields, the sign-in block, and the save and test buttons.
+function mailCardHTML(mail, canEdit){
+  const ro = { canEdit };
+  const mailMode = mail.mode || "smtp";
+  const auth = mail.jmap_auth === "oidc" ? "oidc" : "token";
+  const gm = mail.gmail || {};
+  return "<div class='card' data-section='mail'><p class='dim'>Mail sent when you invite a user or send a password link.</p>" +
+    "<div id='mail-warn-slot'>" + mailWarnHTML(mailWarning(mail)) + "</div>" +
+    "<div class='grid2'>" +
+      setSelect("mail-mode", "Mode", MAIL_MODES, mailMode, Object.assign({ hint:"Default: SMTP." }, ro)) +
+      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
+      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
+    "</div>" +
+    "<div id='mail-part-smtp'" + (mailMode === "smtp" ? "" : " hidden") + "><div class='grid2'>" +
+      setInput("mail-host", "Host", mail.host, ro) +
+      setInput("mail-port", "Port", mail.port || 587, Object.assign({ inputmode:"numeric", hint:"Default: 587." }, ro)) +
+      setInput("mail-user", "Username", mail.username, ro) +
+      setInput("mail-pass", "Password", "", Object.assign({ type:"password", hint: secretHint(mail.password_set) }, ro)) +
+      setSelect("mail-tls", "Encryption", [["starttls","STARTTLS (587)"],["tls","TLS (465)"],["none","None"]],
+        mail.tls || "starttls", Object.assign({ hint:"Default: STARTTLS." }, ro)) +
+    "</div></div>" +
+    "<div id='mail-part-gmail'" + (mailMode === "gmail_api" ? "" : " hidden") + ">" +
+      "<p class='dim'>The key comes from the server file named by <span class='mono'>PDM_GMAIL_SERVICE_ACCOUNT_FILE</span>. This page never takes or shows the key. Give the client ID to Google Workspace with the <span class='mono'>gmail.send</span> scope for domain-wide delegation.</p>" +
+      "<div class='grid2'>" +
+        setInput("mail-gmail-email", "Client email", gm.client_email || "",
+          { canEdit:false, hint: gm.key_file_set ? "" : "No key file is set on the server." }) +
+        setInput("mail-gmail-id", "Client ID", gm.client_id || "", { canEdit:false }) +
+      "</div>" +
+      (gm.problem ? "<div class='errbox'>" + esc(gm.problem) + "</div>" : "") +
+    "</div>" +
+    "<div id='mail-part-signed'" + (mailMode === "gmail_signed_in" ? "" : " hidden") + ">" +
+      "<p class='dim'>Sign in once with the Google account that matches the From address. Mail goes through the Gmail API.</p>" +
+    "</div>" +
+    "<div id='mail-part-jmap'" + (mailMode === "jmap" ? "" : " hidden") + "><div class='grid2'>" +
+      setInput("mail-jmap-url", "Session address", mail.jmap_session_url,
+        Object.assign({ wide:true, placeholder:"https://jmap.example.com/.well-known/jmap" }, ro)) +
+      setSelect("mail-jmap-auth", "Sign-in method", [["token","Token"],["oidc","OpenID Connect"]], auth,
+        Object.assign({ hint:"Default: Token." }, ro)) +
+      "</div>" +
+      "<div class='grid2' id='mail-auth-token'" + (auth === "token" ? "" : " hidden") + ">" +
+        setInput("mail-jmap-token", "API token", "", Object.assign({ type:"password", hint: secretHint(mail.jmap_token_set) }, ro)) +
+      "</div>" +
+      "<div class='grid2' id='mail-auth-oidc'" + (auth === "oidc" ? "" : " hidden") + ">" +
+        setInput("mail-oauth-issuer", "Issuer address", mail.oauth_issuer,
+          Object.assign({ wide:true, placeholder:"https://auth.example.com" }, ro)) +
+        setInput("mail-oauth-scopes", "Scopes", mail.oauth_scopes,
+          Object.assign({ wide:true, placeholder:"openid email offline_access" }, ro)) +
+      "</div>" +
+    "</div>" +
+    "<div class='mail-oauth' id='mail-oauth'" + (mailNeedsConnection(mailMode, auth) ? "" : " hidden") + ">" +
+      mailOAuthHTML(mail, canEdit) + "</div>" +
+    (canEdit ? "<p class='errtext' id='mail-err' role='alert'></p><div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
+      "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
+    "</div>";
+}
+// The settings to save, from the mail card. A blank secret keeps the stored value on the server.
+function mailFormBody(port){
+  const field = (id, fallback) => ($(id) ? $(id).value : fallback);
+  return {
+    mode: $("mail-mode").value || "smtp", host: $("mail-host").value.trim(), port,
+    username: $("mail-user").value.trim(), password: $("mail-pass").value, from: $("mail-from").value.trim(),
+    tls: $("mail-tls").value, login_url: $("mail-url").value.trim(),
+    jmap_session_url: $("mail-jmap-url").value.trim(), jmap_token: $("mail-jmap-token").value,
+    jmap_auth: field("mail-jmap-auth", "token"),
+    oauth_issuer: field("mail-oauth-issuer", "").trim(),
+    oauth_client_id: field("mail-oauth-client-id", "").trim(),
+    oauth_client_secret: field("mail-oauth-secret", ""),
+    oauth_scopes: field("mail-oauth-scopes", "").trim()
+  };
+}
+// Shows the parts of the chosen send mode and sign-in method. The connect block shows only when it applies.
+function syncMailMode(){
+  const mode = $("mail-mode").value, auth = $("mail-jmap-auth").value;
+  $("mail-part-smtp").hidden = mode !== "smtp";
+  $("mail-part-gmail").hidden = mode !== "gmail_api";
+  $("mail-part-signed").hidden = mode !== "gmail_signed_in";
+  $("mail-part-jmap").hidden = mode !== "jmap";
+  $("mail-auth-token").hidden = !(mode === "jmap" && auth === "token");
+  $("mail-auth-oidc").hidden = !(mode === "jmap" && auth === "oidc");
+  $("mail-oauth").hidden = !mailNeedsConnection(mode, auth);
+}
+// The origin of a callback address, or "" when the address is not valid.
+function mailOrigin(url){ try { return new URL(url).origin; } catch(e){ return ""; } }
+// The text for a refusal from the server, or the generic text when the server sent none.
+function mailRefusedText(e){ return (e && (e.detail || e.message)) || "The mailbox was not connected. Try again."; }
+// The mail connect fragment, #mailconnect=<hand-off> or #mailconnect_error=<reason>. The address is cleared first.
+function takeMailFragment(){
+  const h = location.hash || "";
+  let found = null;
+  if (h.startsWith("#mailconnect=")) found = { handoff: h.slice(13) };
+  else if (h.startsWith("#mailconnect_error=")) found = { error: h.slice(19) };
+  if (found){ try { history.replaceState(null, "", location.pathname + location.search); } catch(e){} }
+  return found;
+}
+// The message for a connect error reason. Any other reason gives the generic message.
+function mailConnectErrorText(reason){
+  const text = {
+    provider_error: "The provider did not finish the sign-in. Try again.",
+    flow_invalid: "The connect step expired. Start it again.",
+    token_invalid: "The provider's answer did not pass the checks. Try again or ask your IT admin.",
+    no_email: "The provider did not send an email address. Add the email scope.",
+    no_refresh_token: "The provider gave no refresh token. Check the offline access setting and connect again."
+  };
+  return Object.prototype.hasOwnProperty.call(text, reason) ? text[reason] : "The mailbox was not connected. Try again.";
+}
+// Reads and removes the browser secret of the mail connect. It is removed on every path.
+function mailTakeSecret(){
+  let secret = "";
+  try { secret = sessionStorage.getItem("pdm_mail_secret") || ""; sessionStorage.removeItem("pdm_mail_secret"); } catch(e){ secret = ""; }
+  return secret;
+}
+// The mail settings for the Settings page: the collect answer once, else a fresh read.
+function mailSettingsRead(){
+  const a = MAIL_ANSWER; MAIL_ANSWER = null;
+  return a ? Promise.resolve(a) : api("GET", "/settings/mail");
+}
+// Start-up for a mail connect fragment. Without the browser secret the server is not asked.
+// The result shows on the Settings page, in the mail card.
+async function mailConnectOnLoad(frag){
+  const secret = mailTakeSecret();
+  let d = null, note = mailConnectErrorText(frag.error);
+  if (frag.error === undefined && frag.handoff && secret && TOKEN){
+    try { d = await api("POST", "/settings/mail/oauth/collect", { handoff: frag.handoff, browser_secret: secret }); }
+    catch(e){ note = ["mail_account_mismatch", "mail_identity_missing", "mail_reconnect_needed"].includes(e.reason) ? mailRefusedText(e) : mailConnectErrorText(); }
+  }
+  if (d){ MAIL_ANSWER = d; MAIL_NOTE = ""; } else MAIL_NOTE = note;
+  if (TOKEN) go("settings");
+}
+// The mail card's behaviour: the mode and sign-in method switches, Save, Send test, and Connect or
+// Disconnect mailbox. Every message goes under the form.
+function wireMail(v){
+  const mailErr = text => { if ($("mail-err")) $("mail-err").textContent = text; };
+  const showRefusal = e => { const k = keyRefusal(e); if (k) mailErr(e.detail || e.message); return k; };
+  const wireConnect = () => {
+    const connect = $("mail-oauth-connect");
+    if (connect) connect.onclick = async () => {
+      mailErr("");
+      const cb = $("mail-oauth-callback"), origin = cb ? mailOrigin(cb.value) : "";
+      if (!origin){ mailErr("Set PDM_PUBLIC_URL on the server to connect a mailbox."); return; }
+      if (origin !== location.origin){ mailErr("Open the PDM at " + origin + " to connect the mailbox."); return; }
+      const ps = $("mail-port").value.trim();
+      const port = ps === "" ? 587 : Number(ps);
+      if (!Number.isInteger(port) || port < 1 || port > 65535){
+        fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
+        $("mail-port").focus();
+        return;
+      }
+      let refused = null;
+      const d = await saveSection(connect, "Connecting…", "Mail settings", () => api("PUT", "/settings/mail", mailFormBody(port)).catch(e => { refused = e; e.quiet = true; throw e; }));
+      if (!d){ if (!showRefusal(refused)) mailErr(mailRefusedText(refused)); return; }
+      try {
+        const secret = ssoRandomHex(32);
+        sessionStorage.setItem("pdm_mail_secret", secret);
+        const r = await api("POST", "/settings/mail/oauth/start", { browser_hash: await ssoSha256Hex(secret) });
+        if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
+        location.assign(r.url);
+      } catch(e){
+        try { sessionStorage.removeItem("pdm_mail_secret"); } catch(_){}
+        mailErr(mailRefusedText(e));
+      }
+    };
+    const disc = $("mail-oauth-disconnect");
+    if (disc) disc.onclick = async () => {
+      if (!confirm("Disconnect the mailbox? Mail stops until an admin connects it again.")) return;
+      mailErr("");
+      try {
+        const d = await api("DELETE", "/settings/mail/oauth");
+        $("mail-oauth-status").innerHTML = mailOAuthStatusHTML(d, true);
+        wireConnect();
+        // The server tried to revoke the grant at the provider. When it could not, the admin revokes it there.
+        if (d.revoked === false) mailErr("The mailbox is disconnected here, but the access was not revoked at the provider. Revoke it in the provider's account settings.");
+      } catch(e){ if (!showRefusal(e)) toast("Mailbox: " + e.message, "err"); }
+    };
+  };
+  if ($("mail-mode")) $("mail-mode").onchange = syncMailMode;
+  if ($("mail-jmap-auth")) $("mail-jmap-auth").onchange = syncMailMode;
+  wireConnect();
+  const mailSave = $("mail-save");
+  if (mailSave) mailSave.onclick = async () => {
+    const ps = $("mail-port").value.trim();
+    const port = ps === "" ? 587 : Number(ps);
+    if (!Number.isInteger(port) || port < 1 || port > 65535){
+      fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
+      $("mail-port").focus();
+      return;
+    }
+    const sentPass = $("mail-pass").value;
+    const sentToken = $("mail-jmap-token").value;
+    const sentSecret = $("mail-oauth-secret") ? $("mail-oauth-secret").value : "";
+    mailErr("");
+    let refused = null;
+    const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", mailFormBody(port)).catch(e => { refused = e; if (keyRefusal(e)) e.quiet = true; throw e; }));
+    if (!d){ showRefusal(refused); return; }
+    // The saved settings decide the warning again, so a fixed key or secret clears it without a reload.
+    if ($("mail-warn-slot")) $("mail-warn-slot").innerHTML = mailWarnHTML(mailWarning(d));
+    GS_ADMIN = null; // the dashboard guide reads mail status again
+    if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
+    if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
+    if ($("mail-jmap-token").value === sentToken) $("mail-jmap-token").value = "";
+    if ($("mail-jmap-token-hint")) $("mail-jmap-token-hint").textContent = secretHint(d.jmap_token_set);
+    if ($("mail-oauth-secret-hint")) $("mail-oauth-secret-hint").textContent = secretHint(d.oauth_client_secret_set);
+    if ($("mail-oauth-secret") && $("mail-oauth-secret").value === sentSecret){ $("mail-oauth-secret").value = ""; }
+    if ($("mail-port").value.trim() === ps) $("mail-port").value = String(d.port || port);
+    if ($("mail-stat")) $("mail-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
+    if ($("mail-oauth-status")){ $("mail-oauth-status").innerHTML = mailOAuthStatusHTML(d, true); wireConnect(); }
+  };
+  const mailTest = $("mail-test");
+  if (mailTest) mailTest.onclick = async () => {
+    if (mailTest.disabled) return;
+    mailTest.disabled = true; mailTest.textContent = "Sending…";
+    mailErr("");
+    try {
+      const d = await api("POST", "/settings/mail/test", {});
+      toast("Test message sent to " + (d.to || "you"), "ok");
+    } catch(e){
+      if (!showRefusal(e)) toast("Test message not sent: " + e.message, "err");
+    }
+    finally { mailTest.disabled = false; mailTest.textContent = "Send test"; }
+  };
+  // The result of the connect step, from the start-up fragment, shows once.
+  const mailNote = MAIL_NOTE; MAIL_NOTE = "";
+  if (mailNote) mailErr(mailNote);
+}
 async function saveSection(btn, busyLabel, what, send){
   if (!btn || btn.disabled) return null;
   const sec = btn.closest("[data-section]");
@@ -6729,7 +7916,7 @@ async function saveSection(btn, busyLabel, what, send){
     const d = await send();
     if (sec && sec.dataset.rev === rev) setSectionState(sec, "saved");
     return d;
-  } catch(e){ toast(what + " not saved: " + e.message, "err"); return null; }
+  } catch(e){ if (!(e && e.quiet)) toast(what + " not saved: " + e.message, "err"); return null; }
   finally { btn.disabled = false; btn.textContent = label; }
 }
 function unsavedHTML(){ return "<span class='sec-state dim' role='status'></span>"; }
@@ -6778,7 +7965,7 @@ const NEST_LEN_FIELDS = [["nd-width","width","Sheet width"],["nd-length","length
 function nestDefaultsBody(f){
   const body = { units: f.units, partUnit: f.partUnit, grainDirection: f.grainDirection,
     nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels,
-    nestInCutouts: !!f.nestInCutouts };
+    nestInCutouts: !!f.nestInCutouts, routerLayers: !!f.routerLayers };
   const bad = [];
   for (const [, key, label] of NEST_LEN_FIELDS){
     const s = String(f[key] ?? "").trim();
@@ -6816,7 +8003,7 @@ async function viewSettings(v){
   const [d, gp, mail, osh, proj, preview, nestDef, taskLim] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
-    api("GET", "/settings/mail").catch(() => ({})),
+    mailSettingsRead().catch(() => ({})),
     api("GET", "/settings/onshape").catch(() => ({})),
     api("GET", "/projects").catch(() => ({ projects: [] })),
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
@@ -6862,20 +8049,7 @@ async function viewSettings(v){
     (isHostAdmin() ? "<div class='row' style='margin-top:10px'><button id='task-lim-save'>Save task limits</button>" + unsavedHTML() + "</div>" : "") +
     hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Mail server</h2>" +
-    "<div class='card' data-section='mail'><p class='dim'>SMTP used when you invite a user.</p>" +
-    "<div class='grid2'>" +
-      setInput("mail-host", "Host", mail.host, ro) +
-      setInput("mail-port", "Port", mail.port || 587, Object.assign({ inputmode:"numeric", hint:"Default: 587." }, ro)) +
-      setInput("mail-user", "Username", mail.username, ro) +
-      setInput("mail-pass", "Password", "", Object.assign({ type:"password", hint: secretHint(mail.password_set) }, ro)) +
-      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
-      setSelect("mail-tls", "Encryption", [["starttls","STARTTLS (587)"],["tls","TLS (465)"],["none","None"]],
-        mail.tls || "starttls", Object.assign({ hint:"Default: STARTTLS." }, ro)) +
-      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
-    "</div>" +
-    (canEdit ? "<div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
-      "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
-    "</div>" +
+    mailCardHTML(mail, canEdit) +
     "<h2 class='sec'>Onshape</h2>" +
     "<div class='card' data-section='os'><p class='dim'>Register an Onshape OAuth app, then an <b>Element right panel</b> extension (Part Studio and Assembly) whose Action URL is:</p>" +
     "<p class='mono' style='word-break:break-all'>" + esc(location.origin) + "/static/onshape.html?documentId={$documentId}&amp;workspaceId={$workspaceOrVersionId}&amp;elementId={$elementId}&amp;server=https://cad.onshape.com</p>" +
@@ -6910,6 +8084,7 @@ async function viewSettings(v){
       "<div class='modal-field'><label><input id='nd-gull' type='checkbox' style='width:auto'" + (nd.guillotine?" checked":"") + (canEdit?"":" disabled") + "> Guillotine cut</label>" + setHint("nd-gull", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-cutouts' type='checkbox' style='width:auto'" + (nd.nestInCutouts?" checked":"") + (canEdit?"":" disabled") + "> Nest in cut-outs</label>" + setHint("nd-cutouts", "Seat part copies inside open cut-outs of already-placed parts, so a run finishes on fewer sheets. Default: off.") + "</div>" +
+      "<div class='modal-field'><label><input id='nd-router' type='checkbox' style='width:auto'" + (nd.routerLayers?" checked":"") + (canEdit?"":" disabled") + "> Router layers</label>" + setHint("nd-router", "Flat patterns and nests keep the layers a CNC router needs: OUTLINE, THROUGH and DEPTH_&lt;mm&gt;. Off by default.") + "</div>" +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='nd-save'>Save nesting defaults</button>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -6923,10 +8098,10 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
-    "<h2 class='sec'>My account</h2>" +
+    (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
     "Admins can also reset the password of any user in Administration.</p>" +
-    "<div class='row'><button id='changepw'>Change password…</button></div></div>";
+    "<div class='row'><button id='changepw'>Change password…</button></div></div>" : "");
   const addBtn = $("pn-add");
   if (addBtn) addBtn.onclick = () => addPrefix();
   const cpBtn = $("changepw");
@@ -6964,41 +8139,7 @@ async function viewSettings(v){
         if ($("task-cores").value.trim() === coresRaw) $("task-cores").value = String(saved.cpu_cores);
       });
   };
-  const mailSave = $("mail-save");
-  if (mailSave) mailSave.onclick = async () => {
-    const ps = $("mail-port").value.trim();
-    const port = ps === "" ? 587 : Number(ps);
-    if (!Number.isInteger(port) || port < 1 || port > 65535){
-      fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
-      $("mail-port").focus();
-      return;
-    }
-    const sentPass = $("mail-pass").value;
-    const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", {
-      host: $("mail-host").value.trim(), port,
-      username: $("mail-user").value.trim(),
-      password: $("mail-pass").value,
-      from: $("mail-from").value.trim(),
-      tls: $("mail-tls").value,
-      login_url: $("mail-url").value.trim()
-    }));
-    if (!d) return;
-    GS_ADMIN = null; // the dashboard guide reads mail status again
-    if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
-    if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
-    if ($("mail-port").value.trim() === ps) $("mail-port").value = String(d.port || port);
-    if ($("mail-stat")) $("mail-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
-  };
-  const mailTest = $("mail-test");
-  if (mailTest) mailTest.onclick = async () => {
-    if (mailTest.disabled) return;
-    mailTest.disabled = true; mailTest.textContent = "Sending…";
-    try {
-      const d = await api("POST", "/settings/mail/test", {});
-      toast("Test message sent to " + (d.to || "you"), "ok");
-    } catch(e){ toast("Test message not sent: " + e.message, "err"); }
-    finally { mailTest.disabled = false; mailTest.textContent = "Send test"; }
-  };
+  wireMail(v);
   const osSave = $("os-save");
   if (osSave) osSave.onclick = async () => {
     const sentSecret = $("os-secret").value;
@@ -7034,7 +8175,7 @@ async function viewSettings(v){
     const f = { units: $("nd-units").value, partUnit: $("nd-punit").value,
       grainDirection: $("nd-grain").value, nestingCorner: $("nd-corner").value,
       guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked,
-      nestInCutouts: $("nd-cutouts").checked };
+      nestInCutouts: $("nd-cutouts").checked, routerLayers: $("nd-router").checked };
     for (const [id, key] of NEST_LEN_FIELDS) f[key] = $(id).value;
     const { body, bad } = nestDefaultsBody(f);
     if (bad.length){
@@ -7156,6 +8297,31 @@ function wireGettingStarted(v){
   };
 }
 
+// Leaver sync: the status of the SCIM link. The request fails quietly, and the card then stays hidden.
+async function scimLoadStatus(){
+  try {
+    const d = await api("GET", "/scim/status");
+    return d && d.enabled ? d : null;
+  } catch(_){ return null; }
+}
+// The "Leaver sync (SCIM)" card. It shows only when the server reports SCIM on. Server text goes through esc().
+function scimCardHTML(st){
+  if (!st) return "";
+  const unlinked = st.unlinked || [], uncovered = st.uncovered || [];
+  const none = "<p class='dim'>None</p>";
+  const unRows = unlinked.map(r => "<tr><td>" + esc(r.user_name) + "</td><td>" + esc(r.email) +
+    "</td><td>" + (r.active ? "Active" : "Inactive") + "</td></tr>").join("");
+  const covRows = uncovered.map(r => "<tr><td>" + esc(r.display_name) + "</td><td>" + esc(r.email) + "</td></tr>").join("");
+  return "<h2 class='sec'>Leaver sync (SCIM)</h2>" +
+    "<div class='card'>" +
+    "<p><b>Unlinked accounts (" + unlinked.length + ")</b></p>" +
+    "<p class='dim'>Unlinked accounts come from the identity provider but match no company sign-in user here.</p>" +
+    (unlinked.length ? "<table><thead><tr><th>User name</th><th>Email</th><th>Status</th></tr></thead><tbody>" + unRows + "</tbody></table>" : none) +
+    "<p style='margin-top:14px'><b>Company sign-in users not covered (" + uncovered.length + ")</b></p>" +
+    "<p class='dim'>These company sign-in users get no leaver sync. Check their email at the identity provider.</p>" +
+    (uncovered.length ? "<table><thead><tr><th>Name</th><th>Email</th></tr></thead><tbody>" + covRows + "</tbody></table>" : none) +
+    "</div>";
+}
 async function viewAdmin(v){
   if (!isRole("admin")){
     v.innerHTML = "<div class='card' style='max-width:560px'><h2>Administration</h2>" +
@@ -7163,11 +8329,13 @@ async function viewAdmin(v){
       "<b>" + esc(myName()) + "</b> with role <b>" + esc(ME && ME.user ? ME.user.role : "?") + "</b>.</p></div>";
     return;
   }
-  const [us, aud, vs, mail] = await Promise.all([
+  const [us, aud, vs, mail, , scim] = await Promise.all([
     api("GET", "/users"),
     api("GET", "/audit?limit=100").catch(() => ({ events: [] })),
     api("GET", "/version").catch(() => ({})),
-    api("GET", "/settings/mail").catch(() => null)
+    api("GET", "/settings/mail").catch(() => null),
+    ssoLoadConfig(),
+    scimLoadStatus()
   ]);
   USERS = us.users || [];
   UMAP = {};
@@ -7183,7 +8351,8 @@ async function viewAdmin(v){
     "<h2 class='sec'>Appearance</h2>" +
     "<div class='card'><p class='dim'>Colour theme for the web workspace. Stored in this browser.</p>" +
     themePickerHTML() + "</div>" +
-    "<h2 class='sec'>Users</h2>" + usersTable(us.users || []) +
+    "<h2 class='sec'>Users</h2>" + usersTable(us.users || [], SSO_ON) +
+    scimCardHTML(scim) +
     "<h2 class='sec'>Audit log</h2>" +
     "<div style='max-height:420px;overflow:auto'>" + auditTable(aud.events || []) + "</div>" +
     "<h2 class='sec'>My client settings (JSON)</h2>" +
@@ -7200,9 +8369,14 @@ async function viewAdmin(v){
   wireThemePicker(v);
   v.querySelectorAll("[data-tok]").forEach(b => b.addEventListener("click", () => giveToken(UMAP[b.dataset.tok])));
   v.querySelectorAll("[data-pw]").forEach(b => b.addEventListener("click", () => resetPassword(UMAP[b.dataset.pw])));
+  v.querySelectorAll("[data-link]").forEach(b => b.addEventListener("click", () => passwordLink(UMAP[b.dataset.link])));
+  v.querySelectorAll("[data-unlock]").forEach(b => b.addEventListener("click", () => unlockSignIn(UMAP[b.dataset.unlock])));
   v.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => editUser(UMAP[b.dataset.edit])));
   v.querySelectorAll("[data-active]").forEach(b => b.addEventListener("click", () => toggleUserActive(UMAP[b.dataset.active])));
   v.querySelectorAll("[data-hostadm]").forEach(b => b.addEventListener("click", () => toggleHostAdmin(UMAP[b.dataset.hostadm])));
+  v.querySelectorAll("[data-sso-use]").forEach(b => b.addEventListener("click", () => ssoUseCompany(UMAP[b.dataset.ssoUse])));
+  v.querySelectorAll("[data-sso-confirm]").forEach(b => b.addEventListener("click", () => ssoConfirmLink(UMAP[b.dataset.ssoConfirm])));
+  v.querySelectorAll("[data-sso-remove]").forEach(b => b.addEventListener("click", () => ssoRemoveLink(UMAP[b.dataset.ssoRemove])));
   $("setsave").onclick = async () => {
     try {
       const payload = JSON.parse($("setjson").value || "{}");
@@ -7645,8 +8819,9 @@ async function projectSettingsTab(box){
     section.innerHTML = "<h2 class='sec'>Onshape folder sync</h2>" +
       "<p class='dim'>Imports STEP files for parts and assemblies in the selected folder's direct documents, using each document's default workspace. Existing items in other projects are reported as conflicts.</p>" +
       "<div class='modal-field'><label>Onshape folder ID</label><input id='os-folder-id' value='" + esc(link ? link.folder_id : "") + "' placeholder='Onshape folder ID'></div>" +
-      "<div class='row'><button id='os-folder-save'>Link folder</button> " + (link ? "<button id='os-folder-run' class='primary'" + (link.status === "running" ? " disabled" : "") + ">" + (link.status === "running" ? "Syncing…" : "Sync now") + "</button>" : "") + "</div>" +
-      (link ? "<p class='dim'>Linked: " + esc(link.folder_name) + " · " + esc(link.status) + "</p>" : "") +
+      "<div class='row'><button id='os-folder-save'>Link folder</button> " + (link ? "<button id='os-folder-run' class='primary'" + (link.status === "running" ? " disabled" : "") + ">" + (link.status === "running" ? (link.cancel_requested ? "Ending…" : "Syncing…") : "Sync now") + "</button>" +
+        (link.status === "running" && !link.cancel_requested && isRole("editor") ? "<button id='os-folder-end' title='Stop the sync between documents; what is imported so far stands'>End sync</button>" : "") : "") + "</div>" +
+      (link ? "<p class='dim'>Linked: " + esc(link.folder_name) + " · " + esc(link.status === "cancelled" ? "ended" : link.status) + "</p>" : "") +
       (result.imported != null ? "<p>Imported or updated " + esc(result.imported) + " item(s) from " + esc(result.documents) + " document(s).</p>" : "") +
       (result.error ? "<p class='err'>" + esc(result.error) + "</p>" : "") +
       ((result.conflicts || []).length ? "<p>Conflicts:</p><ul>" + result.conflicts.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "") +
@@ -7658,6 +8833,12 @@ async function projectSettingsTab(box){
     const run = $("os-folder-run");
     if (run) run.onclick = async () => {
       try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await renderProjectTab(); }
+      catch(e){ toast("Onshape sync: " + e.message, "err"); }
+    };
+    const endSync = $("os-folder-end");
+    if (endSync) endSync.onclick = async () => {
+      if (!confirm("End the sync now? It stops between documents; what is imported so far stands.")) return;
+      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync/end", {}); await renderProjectTab(); }
       catch(e){ toast("Onshape sync: " + e.message, "err"); }
     };
     if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") renderProjectTab(); }, 5000);
@@ -7932,6 +9113,16 @@ function versionDownloadName(vv,d){
   const name=sourceFilename(vv,d)||d.item.part_number, dot=name.lastIndexOf(".");
   return dot>0 ? name.slice(0,dot)+"-v"+vv.seq+name.slice(dot) : name+"-v"+vv.seq;
 }
+async function downloadDesign(path, filename){
+  try {
+    const buf = await api("GET", path);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([buf]));
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch(e){ toast("Download: " + e.message, "err"); }
+}
 // Formats the server's `cad.solidcraft` job converts: native CAD goes through
 // Dutchman (feature history where it maps), geometry-only formats through the
 // SolidCraft CLI.
@@ -8009,7 +9200,8 @@ async function scCheckin(itemId, base, versionId, designName, buffer, message){
   const cur = await api("GET", "/items/" + itemId);
   if (base !== null && (!cur.head_version || cur.head_version.id !== versionId))
     throw new Error("The current version changed after you opened this design. Download your edits and compare them with the latest version.");
-  if (cur.lock && cur.lock.user_id !== myId()) throw lockHeldError(cur.lock);
+  if (cur.lock && (cur.lock.user_id !== myId() || (cur.lock.workstation && cur.lock.workstation !== location.hostname)))
+    throw lockHeldError(cur.lock);
   // A checkout taken here is let go again if the check-in fails, so no lock is left behind.
   const took = !cur.lock;
   if (took) await api("POST", "/items/" + itemId + "/checkout", { workstation:location.hostname });
@@ -8018,10 +9210,10 @@ async function scCheckin(itemId, base, versionId, designName, buffer, message){
     const up = await api("PUT", "/blobs", null, new Uint8Array(buffer));
     result = await api("POST", "/items/" + itemId + "/checkin", {
       sha256:up.blob.sha256, base_version:base, commit_message:message,
-      filename:designName, mime_type:"application/octet-stream",
+      filename:designName, mime_type:"application/octet-stream", workstation:location.hostname,
     });
   } catch(e){
-    if (took) await api("DELETE", "/items/" + itemId + "/checkout").catch(() => {});
+    if (took) await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery()).catch(() => {});
     throw e;
   }
   ALLITEMS = []; ALLITEMS_AT = 0;
@@ -8079,6 +9271,7 @@ async function waitForVersionJob(id,button){
     const {job} = await api("GET","/jobs/"+id);
     if (job.status === "done") return true;
     if (["dead","failed"].includes(job.status)) throw new Error(job.last_error || "Processing failed");
+    if (job.status === "cancelled") throw new Error("The task was ended while it was running.");
     await new Promise(resolve=>setTimeout(resolve,1000));
   }
   throw new Error("Still processing. The Dashboard shows the progress under Active jobs. Choose the action again later to get the result.");
@@ -8110,8 +9303,8 @@ async function importVersionToSolidcraft(itemId, version, button){
   const item = await api("GET","/items/"+itemId);
   const dup = (item.versions||[]).find(v=>v.sha256 === meta.artifact.sha256);
   if (dup){ toast("Already imported to SolidCraft. See v"+dup.seq+".","ok"); return; }
-  if (item.lock && item.lock.user_id !== myId())
-    throw new Error("checked out by " + lockName(item.lock) + ". Ask them to check in or to choose Undo checkout, then try again");
+  if (item.lock && (item.lock.user_id !== myId() || (item.lock.workstation && item.lock.workstation !== location.hostname)))
+    throw lockHeldError(item.lock);
   if (button) button.textContent = "Checking in…";
   if (!item.lock) await api("POST","/items/"+itemId+"/checkout",{workstation:location.hostname});
   const bytes = await api("GET","/versions/"+version.id+"/solidcraft/blob");
@@ -8120,7 +9313,7 @@ async function importVersionToSolidcraft(itemId, version, button){
     sha256:up.blob.sha256, size:up.blob.size_bytes,
     base_version: item.head_version ? item.head_version.seq : null,
     commit_message:"Converted v"+version.seq+" to SolidCraft",
-    filename:meta.filename, mime_type:"application/octet-stream",
+    filename:meta.filename, mime_type:"application/octet-stream", workstation:location.hostname,
   });
   toast("Imported to SolidCraft as v"+attempt.version.seq+". The source version stays as it was.","ok",7000);
   ALLITEMS = []; ALLITEMS_AT = 0;
@@ -8191,7 +9384,11 @@ async function viewDetail(v){
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
   const proj = PMAP[it.project_id] || {};
-  const mine = lock && lock.user_id === myId();
+  // This computer holds the lease when the user holds it on this host. The same user on another
+  // computer holds it elsewhere: the user may take it over. An admin may release any lease.
+  const mine = !!lock && lock.user_id === myId() && (!lock.workstation || lock.workstation === location.hostname);
+  const takeOver = !!lock && lock.user_id === myId() && !mine;
+  const releasable = !!lock && lock.user_id !== myId() && isRole("admin");
   v.innerHTML =
     "<div class='row' style='margin-bottom:4px'>" +
     "<button id='dback' class='small'>← " + esc(ROUTE.origin === "explorer" ? (proj.name || "Project") : "Back") + "</button>" +
@@ -8214,6 +9411,8 @@ async function viewDetail(v){
         "<button id='dwebeditor' class='small'>Open in web editor</button>" : "") +
       "<button id='dco' class='small'" + (lock && !mine ? " disabled" : "") + ">" +
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
+      (takeOver ? "<button id='dtake' class='small'>Take over</button>" : "") +
+      (releasable ? "<button id='drelease' class='small'>Release lease</button>" : "") +
       "<input type='file' id='dfile' class='hidden'>" +
       "<button id='dnew' class='small primary'" + (lock && !mine ? " disabled title='" +
         esc(lockName(lock) + " has this item checked out. You can check in a new version after they check in or choose Undo checkout.") + "'" : "") +
@@ -8236,9 +9435,11 @@ async function viewDetail(v){
   if ($("ddownload")) $("ddownload").onclick = () => downloadLatest({ id, filename:d.file && d.file.filename, part_number:it.part_number });
   if ($("dwebeditor")) $("dwebeditor").onclick = () => openWebEditor(id);
   wireNativeActions(v);
+  if ($("dtake")) $("dtake").onclick = () => takeOverLease(id, lock);
+  if ($("drelease")) $("drelease").onclick = () => releaseLease(id, lock);
   $("dco").onclick = async () => {
     try {
-      if (lock) await api("DELETE", "/items/" + id + "/checkout");
+      if (lock) await api("DELETE", "/items/" + id + "/checkout?" + workstationQuery());
       else await api("POST", "/items/" + id + "/checkout", { workstation: location.hostname });
       toast(lock ? "Lock ended" : "Checked out", "ok");
       CUR_RELOAD && CUR_RELOAD();
@@ -8316,7 +9517,7 @@ async function renderDetailTab(){
 function whereUsedCount(used){
   const w = used && used.where_used;
   if (!w) return null;
-  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || []];
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [], w.assemblies || []];
   const n = lists.reduce((sum, l) => sum + l.length, 0);
   if (!n) return null;
   return lists.some(l => l.length >= used.limit) ? n + "+" : n;
@@ -8350,21 +9551,40 @@ function tabWhereUsed(box){
   }
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
-  if (!rows.length){
+  const asm = w.assemblies || [];
+  if (!rows.length && !asm.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
   }
-  const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
-  box.innerHTML = "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
-    rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
-      "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
-      "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
-        : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
-      "<td>" + esc(r.state) + "</td>" +
-      "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
-    "</tbody></table>" +
-    (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  // The manufacturing rows come first, as before. The assemblies follow: the items whose newest version uses this item.
+  let html = "";
+  if (rows.length){
+    const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
+    html = (asm.length ? "<h3 class='sec'>Manufacturing</h3>" : "") +
+      "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
+      rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
+        "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
+        "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
+          : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
+        "<td>" + esc(r.state) + "</td>" +
+        "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  }
+  if (asm.length){
+    html += "<h3 class='sec'>Assemblies</h3>" +
+      "<table><thead><tr><th>Item</th><th>Version</th></tr></thead><tbody>" +
+      asm.map(a => "<tr><td><a href='#/items/" + esc(a.item_id) + "'>" + esc(a.item_number || "Open the item") + "</a></td>" +
+        "<td>v" + esc(a.version) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  box.innerHTML = html;
+}
+// The count of items a version uses, as the version list shows it. Empty for a version that uses none.
+function usesItemsText(n){
+  return n ? "Uses " + n + (n === 1 ? " item" : " items") : "";
 }
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────
@@ -8814,7 +10034,8 @@ async function tabVersions(box){
         (vv.thumbnail_sha256 ? "/versions/" + vv.id + "/thumbnail" : "") + "'></span>" +
         "<b>v" + vv.seq + "</b>" +
         (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
-        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") + "</span></td>" +
+        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") +
+        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +
@@ -8843,14 +10064,7 @@ async function tabVersions(box){
   box.querySelectorAll("[data-dl]").forEach(b => b.addEventListener("click", async () => {
     const vv = vs.find(x => x.id === b.dataset.dl);
     if (!vv) return;
-    try {
-      const buf = await api("GET", "/versions/" + vv.id + "/blob");
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([buf]));
-      a.download = versionDownloadName(vv,d);
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    } catch(e){ toast("Download: " + e.message, "err"); }
+    await downloadDesign("/versions/" + vv.id + "/blob", versionDownloadName(vv,d));
   }));
   box.querySelectorAll("[data-rs]").forEach(b => b.addEventListener("click", () => {
     const vv = vs.find(x => x.id === b.dataset.rs);
@@ -8994,7 +10208,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -9004,13 +10218,24 @@ function tabRevisions(box){
       "<td>" + (vv ? kindBadge(vv.mime_type, vv.native_format || sourceFilename(vv, DETAIL.data)) : "—") + "</td>" +
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
-      "<td class='muted'>" + esc(r.release_note || "") + "</td></tr>";
+      "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
+      "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(the labels go A, B, C…).</div>";
+  box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
+    const revision = revs.find(r => r.id === button.dataset.revisionDownload);
+    if (!revision) return;
+    const version = byId[revision.version_id];
+    // Browsers normalize dot segments in URLs. Older releases can have those labels.
+    const path = revision.label === "." || revision.label === ".."
+      ? "/versions/" + version.id + "/blob"
+      : "/items/" + DETAIL.id + "/revisions/" + encodeURIComponent(revision.label) + "/blob";
+    return downloadDesign(path, sourceFilename(version, DETAIL.data) || DETAIL.data.item.part_number);
+  }));
 }
 
 // ── comments / activity / permissions tabs ──
@@ -9334,6 +10559,7 @@ function liveWho(h){
   }
   if (h.object_type === "job")
     return h.action === "job.failed" ? "A background job failed" :
+      h.action === "job.cancelled" ? "A background job ended" :
       h.action === "job.started" ? "A background job started" : "A background job finished";
   return "Updated";
 }
@@ -9376,6 +10602,12 @@ function liveBarHide(){
 
 // ── init ────────────────────────────────────────────────────────────────
 (function init(){
+  // The company sign-in fragment and the password link are read first, so the router sees a clean
+  // address.
+  const sso = takeSsoFragment();
+  // The mail connect fragment is read and cleared next. The SSO take leaves a #mailconnect address alone.
+  const mailFrag = takeMailFragment();
+  const linkToken = takePasswordLinkToken();
   applyTheme(currentTheme());
   $("themebtn").onclick = () => {
     const i = THEMES.findIndex(t => t.id === currentTheme());
@@ -9392,6 +10624,10 @@ function liveBarHide(){
     }));
   $("skiplink").addEventListener("click", skipToContent);
   window.addEventListener("popstate", onHashNav);
+  window.addEventListener("hashchange", () => {
+    const t = takePasswordLinkToken();
+    if (t) passwordLinkPage(t);
+  });
   window.addEventListener("hashchange", onHashNav);
   let kbdQueued = false;
   new MutationObserver(recs => {
@@ -9466,6 +10702,7 @@ function liveBarHide(){
   $("userkebab").onclick = showUserMenu;
   $("signin-form").onsubmit = e => { e.preventDefault(); signin(); };
   $("token-form").onsubmit = e => { e.preventDefault(); connectFromToken(); };
+  $("sso-start").onclick = () => { if (SSO_CFG && !ssoHopToPublic(SSO_CFG)) ssoBegin(); };
   $("globsearch").addEventListener("keydown", e => {
     if (e.key === "Enter"){
       const q = e.target.value.trim();
@@ -9489,7 +10726,12 @@ function liveBarHide(){
   }).catch(() => {});
   loadPublicBranding();
   startPolling();
-  if (TOKEN) connectFromToken();
+  const ssoCfg = ssoLoadConfig();
+  if (mailFrag) mailConnectOnLoad(mailFrag);
+  if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
+  // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
+  else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
+  else if (TOKEN) connectFromToken();
   else $("login-view").classList.remove("hidden");
 })();
 })();

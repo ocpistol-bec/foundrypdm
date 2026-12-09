@@ -589,7 +589,14 @@ pub async fn sync_folder(
     let mut imported = 0usize;
     let mut errors = Vec::new();
     let mut conflicts = Vec::new();
+    let mut ended = false;
     for doc in &documents {
+        // An end request stops the sync between documents: whatever has been
+        // imported so far stands, the rest is not touched.
+        if folder_sync_end_requested(state, org, project).await? {
+            ended = true;
+            break;
+        }
         let Some(did) = doc.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -698,9 +705,28 @@ pub async fn sync_folder(
             }
         }
     }
-    Ok(
-        json!({"documents": documents.len(), "imported": imported, "conflicts": conflicts, "errors": errors}),
+    Ok(json!({
+        "documents": documents.len(), "imported": imported,
+        "conflicts": conflicts, "errors": errors, "ended": ended,
+    }))
+}
+
+/// Whether the org asked to end the project's running folder sync (checked
+/// between documents by [`sync_folder`]).
+async fn folder_sync_end_requested(
+    state: &AppState,
+    org: Uuid,
+    project: Uuid,
+) -> Result<bool, PdmError> {
+    Ok(sqlx::query_scalar(
+        "SELECT cancel_requested FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2",
     )
+    .bind(project)
+    .bind(org)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(PdmError::Db)?
+    .unwrap_or(false))
 }
 
 /// Export the Onshape element and check it in as a PDM version.
@@ -825,21 +851,26 @@ pub async fn send_to_pdm(
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))?;
     let filename = format!("{}.{}", item.part_number, ext);
+    pdm_core::check_name("File", &filename)?;
     let mime = match ext.as_str() {
         "stl" => "model/stl",
         "pdf" => "application/pdf",
         _ => "application/step",
     };
 
-    pdm_db::acquire_lock(
+    let lease = pdm_db::acquire_lock(
         &state.pool,
         item_id,
         user_id,
         "onshape",
+        "",
         None,
         state.lease_hours,
     )
-    .await?;
+    .await?
+    .ok_or_else(|| {
+        PdmError::conflict_because("held_elsewhere", "item is locked by another user or workstation")
+    })?;
     let file = pdm_db::ensure_file(&state.pool, item_id, &filename, mime).await?;
     let head = pdm_db::get_head_version(&state.pool, file.id).await?;
     let version = pdm_db::create_version(
@@ -856,7 +887,7 @@ pub async fn send_to_pdm(
     let job_payload = json!({ "version_id": version.id, "item_id": item_id });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
-    let _ = pdm_db::release_lock(&state.pool, item_id, user_id).await;
+    let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
 
     for (k, v) in [
         ("source", json!("onshape")),

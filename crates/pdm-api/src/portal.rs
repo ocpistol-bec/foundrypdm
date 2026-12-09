@@ -171,6 +171,7 @@ const PAGE: &str = r##"<!DOCTYPE html>
         <div class="auth-logo"><span class="mark">⬢</span>Foundry PDM</div>
         <p class="auth-sub">Product data vault for your engineering team</p>
         <h3>Sign in</h3>
+        <p class="muted" style="font-size:12px;">Staff with a company account: use the main portal at /.</p>
         <div class="f"><input id="login_email" placeholder="email" autocomplete="email"></div>
         <div class="f"><input id="login_password" type="password" placeholder="password" autocomplete="current-password"></div>
         <div class="f"><input id="login_org" placeholder="organization (only if your email exists in several)" autocomplete="off"></div>
@@ -538,7 +539,7 @@ $("account").onclick = e => {
 async function changePassword(){
   const f = await openModal("Change password",
     [ {id:"current", label:"Current password", type:"password", required:true},
-      {id:"new", label:"New password", type:"password", required:true, placeholder:"minimum 4 characters"},
+      {id:"new", label:"New password", type:"password", required:true},
       {id:"confirm", label:"Confirm new password", type:"password", required:true} ],
     "Change password");
   if (!f) return;
@@ -599,7 +600,7 @@ async function manageMembers(){
       };
       tr.querySelector(".mm-reset").onclick = async () => {
         const f = await openModal("Reset password — " + name,
-          [ {id:"new", label:"New password", type:"password", required:true, placeholder:"minimum 4 characters"},
+          [ {id:"new", label:"New password", type:"password", required:true},
             {id:"confirm", label:"Confirm new password", type:"password", required:true} ],
           "Reset password");
         if (!f) return;

@@ -2,6 +2,52 @@
 
 Foundry PDM server. Dates are UTC.
 
+## Unreleased
+
+### Added
+- **Ending background tasks** (migration 0044 adds `jobs.cancel_requested`; `onshape_folder_sync`
+  gains the same flag). A queued task ends at once and settles to the new `cancelled` status (shown
+  as *Ended* in the portal); a running task gets `cancel_requested`, and the worker's watchdog kills
+  its process within a second — every task's process runs race against the end request. A task the
+  organization ended settles to `cancelled`, not `failed` (an ended laser nest settles its nest row
+  to `cancelled` too).
+  - `POST /jobs/{id}/cancel` (editor): `200` with the job; `409` when the task already finished;
+    `404` for an unknown job of the organization. Audited as `job.cancel_requested`; the worker
+    records `job.cancelled` when a running task settles.
+  - `POST /projects/{id}/onshape-folder/sync/end` (editor): ends a running Onshape folder sync; it
+    stops between documents, and what is imported so far stands. The link's status settles to
+    `cancelled`; `409` when no sync is running.
+  - `POST /laser-nests/{id}/cancel` now ends the nest's job as well: a queued run settles at once,
+    a running run is killed by the worker instead of running to the end.
+  - The task menu, the dashboard's Active jobs and the Jobs page offer an **End** button on queued
+    and running tasks; a running task shows *Ending…* until the worker settles it.
+- **Mail modes** (Settings, Mail server). Invites and password links can go through the Gmail API
+  or a JMAP server, as well as SMTP. The Gmail API mode uses a Google Workspace service account with
+  domain-wide delegation of `gmail.send`. Its key file is named by `PDM_GMAIL_SERVICE_ACCOUNT_FILE`.
+  The JMAP mode uses a session address and an API token. SMTP stays the default.
+- **Mail through a signed-in account.** An admin connects a mailbox once with a browser sign-in. The
+  Google account (signed in) mode sends with the Gmail API. JMAP with OpenID Connect sends with the
+  access token of the provider. The server seals the refresh token with the settings key, and a
+  connect needs a ready key. See `docs/mail-accounts.md`.
+- `POST /settings/mail/oauth/start`, `POST /settings/mail/oauth/collect` and `DELETE /settings/mail/oauth`
+  (admin), and `GET /auth/oauth/mail/callback` (public).
+- `GET` and `PUT /settings/mail` accept `mode`, `jmap_session_url` and `jmap_token`. The answer reports
+  `jmap_token_set` and, for the Gmail API, the client email and client ID. It never returns a token or
+  the key.
+- **Laser nesting: *what each layer is*** (create panel › Parts › per-line
+  *Layers*; `layer_roles` on nest create/re-run; migration 0043 adds
+  `laser_nest_parts.layer_roles`). A part line can pin the role of each layer
+  of its flat pattern — `cut` (through), `blind` (to a `depth_mm`, a router
+  cut that leaves material under it), `mark` (bend/etch that follows the part)
+  or `ignore` (left out of the nest). Left on *Auto* (the default, or a line
+  with no plan) the layer's name decides, exactly as before; the legacy
+  `layer_cut` / `layers_mark` fields keep working. A named layer is
+  authoritative (its role and a blind depth come from the plan, not the name).
+  `GET /items/{id}/flat-pattern/layers` lists a part's flat-pattern layers with
+  the role the nest would guess, and the panel's picks are prefilled from it.
+  The plan is recorded on the part line and written to the manifest
+  (`layer_roles` + `resolved_blind_layers`).
+
 ## V.01-83 — nest in cut-outs
 
 ### Added

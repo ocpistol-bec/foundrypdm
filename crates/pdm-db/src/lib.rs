@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 pub mod migrate;
 pub mod password;
+mod scim;
 
 pub use password::{hash_password, verify_password};
+pub use scim::*;
 
 // ── Migrations ───────────────────────────────────────────────────────────
 
@@ -529,6 +531,48 @@ pub async fn get_mail_settings(pool: &PgPool, org_id: Uuid) -> Result<serde_json
     Ok(v.unwrap_or_else(|| serde_json::json!({})))
 }
 
+/// The mail settings of every org that has them, with the org id (read only).
+pub async fn all_mail_settings(pool: &PgPool) -> Result<Vec<(Uuid, serde_json::Value)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, settings->'mail' FROM organizations WHERE settings->'mail' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The orgs whose mail settings hold a plain `password` or `jmap_token`. Their rows stay locked
+/// until `tx` ends.
+pub async fn mail_settings_with_plain_secrets(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<(Uuid, serde_json::Value)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, settings->'mail' FROM organizations \
+         WHERE (settings->'mail') ? 'password' OR (settings->'mail') ? 'jmap_token' \
+         FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Replaces an org's mail settings inside `tx` (see `mail_settings_with_plain_secrets`).
+pub async fn set_mail_settings_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+    mail: &serde_json::Value,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{mail}', $1, true) WHERE id = $2",
+    )
+    .bind(mail)
+    .bind(org_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 pub async fn get_onshape_settings(
     pool: &PgPool,
     org_id: Uuid,
@@ -860,18 +904,550 @@ pub async fn get_user_by_id(pool: &PgPool, id: Uuid) -> Result<Option<User>, Pdm
     .map_err(PdmError::Db)
 }
 
+/// Sets a password for a user who signs in with one. Returns false, and changes nothing, when the
+/// user is on the company sign-in (`sign_in = 'sso'`) or does not exist. The caller turns false
+/// into the `sso_account` refusal.
 pub async fn set_user_password(
     pool: &PgPool,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<(), PdmError> {
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+) -> Result<bool, PdmError> {
+    let done = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND sign_in = 'password'")
         .bind(user_id)
         .bind(password_hash)
         .execute(pool)
         .await
         .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Delete a user's unused password links, so an older link can't set the password after a new one
+/// was set. Returns how many were deleted.
+pub async fn void_password_links(pool: &PgPool, user_id: Uuid) -> Result<u64, PdmError> {
+    let done = sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected())
+}
+
+// ── One-time password links ─────────────────────────────────────────────
+
+/// A password link made for a user. The token itself is never stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PasswordLink {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    /// `invite` or `reset`.
+    pub purpose: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A usable link, with its user's email and whether the account is active.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PasswordLinkFound {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub purpose: String,
+    pub expires_at: DateTime<Utc>,
+    pub email: String,
+    pub active: bool,
+}
+
+/// Store a new link for a user. The user's unused links are deleted first, so a new link replaces
+/// the old ones.
+pub async fn create_password_link(
+    pool: &PgPool,
+    user_id: Uuid,
+    org_id: Uuid,
+    purpose: &str,
+    token_hash: &str,
+    expires_at: DateTime<Utc>,
+    created_by: Option<Uuid>,
+) -> Result<PasswordLink, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // Lock the user row first, as `use_password_link` does, so both take the locks in one order.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let link = sqlx::query_as::<_, PasswordLink>(
+        "INSERT INTO password_links (user_id, org_id, purpose, token_hash, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, user_id, org_id, purpose, expires_at",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .bind(purpose)
+    .bind(token_hash)
+    .bind(expires_at)
+    .bind(created_by)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(link)
+}
+
+/// The unused, unexpired link with this token hash.
+pub async fn find_password_link(pool: &PgPool, token_hash: &str) -> Result<Option<PasswordLinkFound>, PdmError> {
+    sqlx::query_as::<_, PasswordLinkFound>(
+        "SELECT l.user_id, l.org_id, l.purpose, l.expires_at, u.email, u.active
+           FROM password_links l JOIN users u ON u.id = l.user_id
+          WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The outcome of [`use_password_link`].
+pub enum PasswordLinkUse {
+    /// The link was used and the password is set. `web_sessions_ended` counts the web sign-ins
+    /// the new password ended.
+    Done {
+        link: PasswordLink,
+        web_sessions_ended: u64,
+    },
+    /// The link can't be used: unknown, used, expired, or its account is inactive.
+    Unusable,
+    /// The account is on the company sign-in. The link is marked used, and no password is set.
+    SsoAccount,
+}
+
+/// The sign-in method (`'password'` or `'sso'`) of the account that a link belongs to. Unlike
+/// [`find_password_link`] this ignores whether the link is used, expired or its account active,
+/// so a link made before the move still answers with the company sign-in. `None` for no link.
+pub async fn password_link_sign_in(pool: &PgPool, token_hash: &str) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT u.sign_in FROM password_links l JOIN users u ON u.id = l.user_id WHERE l.token_hash = $1",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Marks a link used without setting a password. Used for a link whose account is on the company
+/// sign-in. Returns false when no link has this hash.
+pub async fn void_password_link(pool: &PgPool, token_hash: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query("UPDATE password_links SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL")
+        .bind(token_hash)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Use a link. In one transaction: mark it used (only if it is unused, unexpired and its account
+/// active), set the password, delete the user's other unused links and end the user's web
+/// sign-ins. The password is set only when the account signs in with a password. On an account on
+/// the company sign-in, the link is still marked used and nothing else changes. `Unusable` when the
+/// link can't be used, so of two uses at once, one wins.
+pub async fn use_password_link(
+    pool: &PgPool,
+    token_hash: &str,
+    password_hash: &str,
+) -> Result<PasswordLinkUse, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // Lock the user row before the link row, so every change to both takes them in one order.
+    let owner = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM password_links WHERE token_hash = $1")
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let Some(owner) = owner else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(PasswordLinkUse::Unusable);
+    };
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let link = sqlx::query_as::<_, PasswordLink>(
+        "UPDATE password_links l SET used_at = now()
+           FROM users u
+          WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()
+            AND u.id = l.user_id AND u.active
+         RETURNING l.id, l.user_id, l.org_id, l.purpose, l.expires_at",
+    )
+    .bind(token_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(link) = link else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(PasswordLinkUse::Unusable);
+    };
+    let set = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND sign_in = 'password'")
+        .bind(link.user_id)
+        .bind(password_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    if set.rows_affected() == 0 {
+        // The account is on the company sign-in (or was just moved). Keep the used mark, set
+        // nothing else.
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(PasswordLinkUse::SsoAccount);
+    }
+    sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(link.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let web_sessions_ended = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+        .bind(link.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .rows_affected();
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(PasswordLinkUse::Done {
+        link,
+        web_sessions_ended,
+    })
+}
+
+/// Moves a staff account to the company sign-in, in one transaction: sets `sign_in = 'sso'`,
+/// clears the password hash, marks the account's unused password links used, and deletes its web
+/// sign-in tokens (kind `web`). Agent and API tokens (kind `api`) stay. `NotFound` when the user
+/// does not exist. This is the unguarded move, used by `pdm-cli`.
+pub async fn move_user_to_sso(pool: &PgPool, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let moved = move_user_to_sso_in(&mut tx, user_id).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(moved)
+}
+
+/// The refusal for the admin's own move (the web route).
+pub const SELF_SSO_MESSAGE: &str = "You cannot move your own account to the company sign-in. Ask another admin.";
+/// The refusal for a move that would leave no active admin (or host admin) on a password.
+pub const LAST_PASSWORD_ADMIN_MESSAGE: &str = "Keep at least one admin with a password for emergencies.";
+
+/// An active admin, read for the last-password-admin guard. `can_sign_in` is the one definition of
+/// "can sign in with a password" in this guard: the account is active, `sign_in = 'password'`, and
+/// a password hash is stored. An invited admin with no password set does not count.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AdminSignIn {
+    pub id: Uuid,
+    pub is_host_admin: bool,
+    pub can_sign_in: bool,
+}
+
+/// A change to an admin account that can remove the last administrator who can sign in with a
+/// password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminChange {
+    /// The account moves to the company sign-in and loses its password.
+    Move,
+    /// The account is disabled.
+    Disable,
+    /// The account stops being an admin: a role change, or an outside account.
+    Demote,
+    /// Host admin is revoked. The account stays an admin.
+    RevokeHost,
+}
+
+/// The refusal for a change to the admin account `target`, given the active admins of its
+/// organization and the active host admins of the server (each lists `target` when it qualifies).
+/// It refuses when the change removes the last admin who can sign in with a password from the
+/// organization, or the last host admin who can sign in with a password from the server. Pure, so
+/// tests can call it.
+pub fn admin_change_refusal(
+    org_admins: &[AdminSignIn],
+    hosts: &[AdminSignIn],
+    target: Uuid,
+    change: AdminChange,
+) -> Option<&'static str> {
+    let others_can_sign_in = |rows: &[AdminSignIn]| rows.iter().any(|a| a.id != target && a.can_sign_in);
+    // Every change but a host revoke takes the account out of the organization's admins.
+    let org_loses = change != AdminChange::RevokeHost
+        && org_admins.iter().any(|a| a.id == target && a.can_sign_in);
+    // Every change takes the host status away from the account, too.
+    let host_loses = hosts.iter().any(|a| a.id == target && a.can_sign_in);
+    if (org_loses && !others_can_sign_in(org_admins)) || (host_loses && !others_can_sign_in(hosts)) {
+        Some(LAST_PASSWORD_ADMIN_MESSAGE)
+    } else {
+        None
+    }
+}
+
+/// Locks what the guard reads, in the one order every guarded change uses: the host-admin lock
+/// (as `set_host_admin` takes it), then the admin rows of the organization, then the host admin
+/// rows of the server. The caller locks the organization row first.
+async fn lock_admin_capacity(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+) -> Result<(Vec<AdminSignIn>, Vec<AdminSignIn>), PdmError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(HOST_ADMIN_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let org_admins = sqlx::query_as::<_, AdminSignIn>(
+        "SELECT id, is_host_admin, (sign_in = 'password' AND password_hash IS NOT NULL) AS can_sign_in
+           FROM users WHERE org_id = $1 AND role = 'admin' AND active
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let hosts = sqlx::query_as::<_, AdminSignIn>(
+        "SELECT id, is_host_admin, (sign_in = 'password' AND password_hash IS NOT NULL) AS can_sign_in
+           FROM users WHERE is_host_admin AND active
+          ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((org_admins, hosts))
+}
+
+/// Locks the organization row. Account changes in one organization run one at a time (see
+/// `update_user`), so this comes first in every guarded change.
+async fn lock_organization(tx: &mut sqlx::PgConnection, org_id: Uuid) -> Result<(), PdmError> {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
     Ok(())
+}
+
+/// Like [`move_user_to_sso`], but refuses in the same transaction when the move would leave no
+/// admin on a password. The org's active admin rows are locked first (one lock order), so two moves
+/// at once cannot both pass the check.
+pub async fn move_user_to_sso_guarded(pool: &PgPool, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    lock_organization(&mut tx, org_id).await?;
+    let (org_admins, hosts) = lock_admin_capacity(&mut tx, org_id).await?;
+    if let Some(message) = admin_change_refusal(&org_admins, &hosts, user_id, AdminChange::Move) {
+        return Err(PdmError::Conflict(message.into()));
+    }
+    let moved = move_user_to_sso_in(&mut tx, user_id).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(moved)
+}
+
+/// Creates a web sign-in token only while the account still signs in the way the token says:
+/// active, `sign_in` equal to `sign_in`, and, for a password, a password hash stored. The account
+/// row is locked (`FOR SHARE`) in the same transaction as the insert, and a move to the company
+/// sign-in takes the row lock too. So a move that commits first is seen here, and an insert that
+/// commits first is seen by the move, which then ends it. `false` when nothing was inserted.
+pub async fn create_web_session_token_if(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    token_hash: &str,
+    sign_in: &str,
+) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let still = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM users
+          WHERE id = $1 AND org_id = $2 AND active AND sign_in = $3
+            AND ($3 <> 'password' OR password_hash IS NOT NULL)
+          FOR SHARE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .bind(sign_in)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if still.is_none() {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO api_tokens (org_id, user_id, name, token_hash, scopes, kind)
+         VALUES ($1, $2, 'web-login', $3, 'full', 'web')",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(true)
+}
+
+/// The move itself, inside the caller's transaction: see [`move_user_to_sso`].
+async fn move_user_to_sso_in(tx: &mut sqlx::PgConnection, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    // Lock the user row first, as `use_password_link` does, so both take locks in one order.
+    let had_hash = sqlx::query_scalar::<_, bool>(
+        "SELECT password_hash IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    // Runs on every call, also for an account already on the company sign-in, so a stale hash,
+    // an open link or a web token left behind is always cleaned.
+    sqlx::query("UPDATE users SET sign_in = 'sso', password_hash = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let links_used = sqlx::query("UPDATE password_links SET used_at = now() WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .rows_affected();
+    let sessions_ended = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .rows_affected();
+    // The account's failed sign-ins and any wait or hold start again, as with a new password.
+    let (org_id, email) = sqlx::query_as::<_, (Uuid, String)>("SELECT org_id, email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let cleared = clear_sign_in_failures_in(tx, org_id, &email).await?;
+    Ok(SsoMove {
+        sessions_ended,
+        changed: had_hash || links_used > 0 || sessions_ended > 0 || cleared,
+    })
+}
+
+/// What [`move_user_to_sso`] cleared. `changed` is false when there was nothing to clear.
+pub struct SsoMove {
+    /// Web sign-in tokens deleted.
+    pub sessions_ended: u64,
+    /// The account had a password hash, a link was marked used, or a web token was deleted.
+    pub changed: bool,
+}
+
+#[cfg(test)]
+mod sso_move_tests {
+    use super::*;
+
+    fn row(id: u128, host: bool, can_sign_in: bool) -> AdminSignIn {
+        AdminSignIn { id: Uuid::from_u128(id), is_host_admin: host, can_sign_in }
+    }
+    fn u(id: u128) -> Uuid {
+        Uuid::from_u128(id)
+    }
+
+    #[test]
+    fn the_last_admin_who_can_sign_in_cannot_move_to_the_company_sign_in() {
+        let only = [row(1, true, true)];
+        assert_eq!(admin_change_refusal(&only, &only, u(1), AdminChange::Move), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        let two = [row(1, false, true), row(2, false, true)];
+        assert_eq!(admin_change_refusal(&two, &[], u(1), AdminChange::Move), None, "another admin keeps a password");
+    }
+
+    #[test]
+    fn an_invited_admin_with_no_password_does_not_count() {
+        // Admin 2 is invited and has no password set, so admin 1 is still the last one who can sign in.
+        let org = [row(1, false, true), row(2, false, false)];
+        assert_eq!(admin_change_refusal(&org, &[], u(1), AdminChange::Demote), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        assert_eq!(admin_change_refusal(&org, &[], u(1), AdminChange::Disable), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+    }
+
+    #[test]
+    fn the_last_host_admin_who_can_sign_in_cannot_be_revoked_or_moved() {
+        // The host list holds active host admins only, so admin 3 is not in it.
+        let hosts = [row(1, true, true), row(2, true, false)];
+        assert_eq!(admin_change_refusal(&[], &hosts, u(1), AdminChange::RevokeHost), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        let with_host = [row(1, true, true), row(2, true, true)];
+        assert_eq!(admin_change_refusal(&[], &with_host, u(1), AdminChange::RevokeHost), None);
+    }
+
+    #[test]
+    fn a_host_revoke_keeps_the_organization_admin() {
+        // The target stays an org admin after a revoke, so the org check does not apply.
+        let org = [row(1, true, true)];
+        let hosts = [row(1, true, true), row(2, true, true)];
+        assert_eq!(admin_change_refusal(&org, &hosts, u(1), AdminChange::RevokeHost), None);
+    }
+
+    #[test]
+    fn a_host_admin_in_another_organization_counts_for_the_server() {
+        // The server's host admins include one in another organization, so this one may move.
+        let org_a = [row(1, true, true), row(2, false, true)];
+        let hosts = [row(1, true, true), row(9, true, true)];
+        assert_eq!(admin_change_refusal(&org_a, &hosts, u(1), AdminChange::Move), None);
+    }
+
+    #[test]
+    fn an_account_that_is_not_a_password_admin_changes_freely() {
+        let rows = [row(1, true, true), row(4, false, true)];
+        assert_eq!(admin_change_refusal(&rows, &rows, u(4), AdminChange::Move), None, "not an admin");
+        assert_eq!(admin_change_refusal(&rows, &rows, u(9), AdminChange::Disable), None, "not an active admin");
+        let sso = [row(1, true, false)];
+        assert_eq!(admin_change_refusal(&sso, &sso, u(1), AdminChange::Move), None, "already on the company sign-in");
+    }
+}
+
+/// An account found by email at sign-in, with its sign-in method in the same row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LoginCandidate {
+    #[sqlx(flatten)]
+    pub user: User,
+    /// `'password'` or `'sso'`.
+    pub sign_in: String,
+}
+
+/// [`get_users_by_email`] with each account's sign-in method, in one query (sign-in only).
+pub async fn get_login_candidates(pool: &PgPool, email: &str) -> Result<Vec<LoginCandidate>, PdmError> {
+    sqlx::query_as::<_, LoginCandidate>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash, sign_in
+             FROM users WHERE email = $1",
+    )
+    .bind(email)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// True when an admin's change turns a user off (leaver sync): the request asks for `active: false`,
+/// or the user was active and is now off.
+pub fn admin_turns_off(requested_active: Option<bool>, was_active: bool, active: bool) -> bool {
+    requested_active == Some(false) || (was_active && !active)
+}
+
+#[cfg(test)]
+mod admin_off_tests {
+    use super::admin_turns_off;
+
+    #[test]
+    fn an_explicit_off_counts_even_when_the_user_is_already_off() {
+        assert!(admin_turns_off(Some(false), false, false));
+        assert!(admin_turns_off(Some(false), true, false));
+    }
+
+    #[test]
+    fn an_on_or_no_request_does_not_count_as_off() {
+        assert!(!admin_turns_off(Some(true), false, true));
+        assert!(!admin_turns_off(None, false, false));
+        assert!(!admin_turns_off(None, true, true));
+        assert!(admin_turns_off(None, true, false));
+    }
 }
 
 pub async fn update_user(
@@ -881,6 +1457,24 @@ pub async fn update_user(
     display_name: &str,
     role: &str,
     active: bool,
+    guard_password_admins: bool,
+) -> Result<User, PdmError> {
+    update_user_requested(pool, org_id, user_id, display_name, role, active, guard_password_admins, None).await
+}
+
+/// [`update_user`], with the active flag the request named (`requested_active`, None when it named
+/// none). An admin's turn-off sets `disabled_by = 'admin'` even when SCIM already turned the user
+/// off, so a later SCIM `active: true` cannot undo it. A turn-on clears the flag.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_user_requested(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    display_name: &str,
+    role: &str,
+    active: bool,
+    guard_password_admins: bool,
+    requested_active: Option<bool>,
 ) -> Result<User, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     // Serialize account changes within an org so concurrent requests cannot
@@ -891,6 +1485,13 @@ pub async fn update_user(
         .await
         .map_err(PdmError::Db)?
         .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    // With company sign-in on, the admins who can sign in with a password are read under the locks
+    // first (see `lock_admin_capacity`), before the target row.
+    let capacity = if guard_password_admins {
+        Some(lock_admin_capacity(&mut tx, org_id).await?)
+    } else {
+        None
+    };
     let target = sqlx::query_as::<_, User>(
         "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
          FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
@@ -924,8 +1525,23 @@ pub async fn update_user(
             ));
         }
     }
+    if let Some((org_admins, hosts)) = &capacity
+        && target.active
+        && target.role == "admin"
+        && (!active || role != "admin")
+    {
+        let change = if !active { AdminChange::Disable } else { AdminChange::Demote };
+        if let Some(message) = admin_change_refusal(org_admins, hosts, user_id, change) {
+            return Err(PdmError::Conflict(message.into()));
+        }
+    }
+    // A turn-off by an admin sets `disabled_by = 'admin'`, and a turn-on clears it. Both happen in
+    // this statement.
+    let turned_off = admin_turns_off(requested_active, target.active, active);
     let user = sqlx::query_as::<_, User>(
-        "UPDATE users SET display_name = $2, role = $3, active = $4 WHERE id = $1 AND org_id = $5
+        "UPDATE users SET display_name = $2, role = $3, active = $4,
+                disabled_by = CASE WHEN $4 THEN NULL WHEN $6 THEN 'admin' ELSE disabled_by END
+          WHERE id = $1 AND org_id = $5
          RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
     )
     .bind(user_id)
@@ -933,6 +1549,7 @@ pub async fn update_user(
     .bind(role)
     .bind(active)
     .bind(org_id)
+    .bind(turned_off)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -978,6 +1595,7 @@ pub async fn set_host_admin(
     pool: &PgPool,
     user_id: Uuid,
     grant: bool,
+    guard_password_admins: bool,
 ) -> Result<(User, bool), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -1001,6 +1619,28 @@ pub async fn set_host_admin(
         return Err(PdmError::Conflict(
             "only an active admin can be made a host admin".into(),
         ));
+    }
+    // An outside account is never a host admin. The row is locked above, so the kind cannot change
+    // before the grant is written.
+    if grant {
+        let kind = sqlx::query_scalar::<_, String>("SELECT kind FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        if kind != "staff" {
+            return Err(PdmError::BadRequest(
+                "an outside account can't be a host administrator".into(),
+            ));
+        }
+    }
+    // With company sign-in on, a revoke also refuses when it leaves no host admin who can sign in with
+    // a password. The host lock is held already, so the read below sees every other change.
+    if !grant && guard_password_admins {
+        let (_, hosts) = lock_admin_capacity(&mut tx, target.org_id).await?;
+        if let Some(message) = admin_change_refusal(&[], &hosts, user_id, AdminChange::RevokeHost) {
+            return Err(PdmError::Conflict(message.into()));
+        }
     }
     if !grant {
         let others: bool = sqlx::query_scalar(
@@ -1185,6 +1825,230 @@ pub async fn touch_token(pool: &PgPool, id: Uuid) -> Result<(), PdmError> {
         .await
         .map_err(PdmError::Db)?;
     Ok(())
+}
+
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// One of the caller's own tokens, for listing and revoking (no hash).
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct OwnToken {
+    pub id: Uuid,
+    pub name: String,
+    /// `api` for an access token (a device sign-in makes one), `web` for a portal sign-in session.
+    pub kind: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The caller's tokens, oldest first. This includes the portal sign-in sessions the caller has
+/// open (`kind` is `web`), so a user can also end a session on another computer.
+/// Delete the account's web sign-ins (`kind = 'web'`), except the one `keep` names. API tokens and
+/// device tokens stay. Returns how many were deleted.
+pub async fn delete_web_sessions(pool: &PgPool, user_id: Uuid, keep: Option<Uuid>) -> Result<u64, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web' AND ($2::uuid IS NULL OR id <> $2)",
+    )
+    .bind(user_id)
+    .bind(keep)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected())
+}
+
+pub async fn list_own_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<OwnToken>, PdmError> {
+    sqlx::query_as::<_, OwnToken>(
+        "SELECT id, name, kind, created_at, last_used_at, expires_at FROM api_tokens
+          WHERE user_id = $1 ORDER BY created_at",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Revoke one of the caller's own tokens. False when it is not theirs or does not exist.
+pub async fn delete_own_token(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> Result<bool, PdmError> {
+    let r = sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
+        .bind(token_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in request that waits for approval, as the approving user sees it.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub client: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Start a request. Expired requests are purged first. When `max_pending` requests are already
+/// waiting, approved or refused but not yet collected, the new request is refused
+/// (`too_many_pending`). A user-code clash is a unique violation. The caller retries with a new code.
+pub async fn start_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    user_code: &str,
+    client: &str,
+    lifetime_minutes: i64,
+    max_pending: i64,
+) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM device_logins WHERE expires_at < now()")
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM device_logins WHERE collected_at IS NULL")
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    if pending >= max_pending {
+        return Err(PdmError::conflict_because(
+            "too_many_pending",
+            "too many sign-in requests are waiting. Try again in a few minutes.",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO device_logins (device_code_hash, user_code, client, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(mins => $4::int))",
+    )
+    .bind(device_code_hash)
+    .bind(user_code)
+    .bind(client)
+    .bind(i32::try_from(lifetime_minutes).unwrap_or(10))
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// A request that still waits for a decision: not expired, approved, refused or collected.
+pub async fn waiting_device_login(pool: &PgPool, user_code: &str) -> Result<Option<DeviceLogin>, PdmError> {
+    sqlx::query_as::<_, DeviceLogin>(
+        "SELECT user_code, client, created_at, expires_at FROM device_logins
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL",
+    )
+    .bind(user_code)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Approve (`approve = true`, for `user_id`) or refuse a waiting request. False when no request
+/// waits with that code.
+pub async fn decide_device_login(
+    pool: &PgPool,
+    user_code: &str,
+    user_id: Uuid,
+    approve: bool,
+) -> Result<bool, PdmError> {
+    let sql = if approve {
+        "UPDATE device_logins SET approved_by = $2, approved_at = now()
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    } else {
+        "UPDATE device_logins SET denied_at = now()
+          WHERE user_code = $1 AND expires_at > now() AND $2::uuid IS NOT NULL
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    };
+    let r = sqlx::query(sql)
+        .bind(user_code)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in row as the collect reads it: id, approver, refusal, collection, still live,
+/// client.
+type DeviceLoginRow = (Uuid, Option<Uuid>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, bool, String);
+
+/// What a collect found.
+#[derive(Debug)]
+pub enum DeviceCollect {
+    /// A token was made for the approving user. `token_id` is its id. The caller made the value.
+    Signed { org_id: Uuid, user: User, token_id: Uuid, expires_at: DateTime<Utc> },
+    /// Still waits for the user's decision.
+    Pending,
+    /// Refused in the portal.
+    Denied,
+    /// No such request, or it expired, or it was already collected.
+    Gone,
+}
+
+/// Collect an approved request, once. The request row is locked, marked collected and the token
+/// made in one transaction, so parallel collects make exactly one token.
+pub async fn collect_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    token_hash: &str,
+    token_days: i64,
+) -> Result<DeviceCollect, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let row: Option<DeviceLoginRow> = sqlx::query_as(
+        "SELECT id, approved_by, denied_at, collected_at, expires_at > now(), client
+           FROM device_logins WHERE device_code_hash = $1 FOR UPDATE",
+    )
+    .bind(device_code_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((id, approved_by, denied_at, collected_at, live, client)) = row else {
+        return Ok(DeviceCollect::Gone);
+    };
+    if collected_at.is_some() || !live {
+        return Ok(DeviceCollect::Gone);
+    }
+    if denied_at.is_some() {
+        return Ok(DeviceCollect::Denied);
+    }
+    let Some(user_id) = approved_by else {
+        return Ok(DeviceCollect::Pending);
+    };
+    sqlx::query("UPDATE device_logins SET collected_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let user = sqlx::query_as::<_, User>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
+         FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if !user.active {
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(DeviceCollect::Denied);
+    }
+    let name = if client.is_empty() {
+        "Device sign-in".to_string()
+    } else {
+        format!("Device sign-in: {client}")
+    };
+    let (token_id, expires_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO api_tokens (org_id, user_id, name, token_hash, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, 'full', now() + make_interval(days => $5::int))
+         RETURNING id, expires_at",
+    )
+    .bind(user.org_id)
+    .bind(user.id)
+    .bind(&name)
+    .bind(token_hash)
+    .bind(i32::try_from(token_days).unwrap_or(90))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(DeviceCollect::Signed { org_id: user.org_id, user, token_id, expires_at })
 }
 
 // ── Projects ─────────────────────────────────────────────────────────────
@@ -1906,6 +2770,402 @@ pub async fn folder_in_project(
     .map_err(PdmError::Db)
 }
 
+// ── Outside accounts and project members ────────────────────────────────
+//
+// Staff accounts see every project. An outside account sees only the projects it is a member of,
+// and it may only view and download them. Outside accounts always have the viewer role, which the
+// database enforces with `users_outside_are_viewers`.
+
+/// An account's kind, `"staff"` or `"outside"`. `None` when there is no such user.
+pub async fn user_kind(pool: &PgPool, user_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>("SELECT kind FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The kind of every account in an organization, by user id.
+pub async fn user_kinds(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uuid, String)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, String)>("SELECT id, kind FROM users WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// [`create_user`] with the account's kind and sign-in method (`'password'` or `'sso'`). An outside
+/// account with a role other than viewer is refused by the database, and so is an outside account
+/// on the company sign-in. A company sign-in account never gets a password hash: the SQL writes
+/// NULL for it, whatever `password_hash` holds.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_user_of_kind(
+    pool: &PgPool,
+    org_id: Uuid,
+    email: &str,
+    display_name: &str,
+    role: &str,
+    password_hash: Option<&str>,
+    kind: &str,
+    sign_in: &str,
+) -> Result<User, PdmError> {
+    sqlx::query_as::<_, User>(
+        "INSERT INTO users (org_id, email, display_name, role, password_hash, kind, sign_in)
+         VALUES ($1, $2, $3, $4,
+                 CASE WHEN $7::text = 'sso' THEN NULL ELSE $5::text END,
+                 $6, $7)
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(org_id)
+    .bind(email)
+    .bind(display_name)
+    .bind(role)
+    .bind(password_hash)
+    .bind(kind)
+    .bind(sign_in)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Change an account's kind. An account that becomes outside gets the viewer role. The change is
+/// refused while the account holds check-outs, and for the last active administrator. An account
+/// that becomes staff loses its project memberships, because staff see every project.
+pub async fn set_user_kind(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    kind: &str,
+    guard_password_admins: bool,
+) -> Result<User, PdmError> {
+    if !matches!(kind, "staff" | "outside") {
+        return Err(PdmError::Validation(format!("invalid account kind '{kind}'")));
+    }
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // The same lock as `update_user`. Account changes in one organization run one at a time.
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    // With company sign-in on, the capacity locks come before the target row (see `update_user`).
+    let capacity = if guard_password_admins {
+        Some(lock_admin_capacity(&mut tx, org_id).await?)
+    } else {
+        None
+    };
+    let target = sqlx::query_as::<_, User>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
+         FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    // An outside account can't check in or release. It may not keep check-outs.
+    if kind == "outside" {
+        let held = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM file_locks WHERE user_id = $1 AND lease_expires_at > now()",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if held > 0 {
+            return Err(PdmError::Conflict(format!(
+                "the account holds {held} check-out(s). Release them before making it an outside account."
+            )));
+        }
+    }
+    if kind == "outside" && target.active && target.role == "admin" {
+        let other_admin = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users
+             WHERE org_id = $1 AND id <> $2 AND active AND role = 'admin' AND kind = 'staff')",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if !other_admin {
+            return Err(PdmError::Conflict(
+                "cannot make the last active administrator an outside account".into(),
+            ));
+        }
+    }
+    if let Some((org_admins, hosts)) = &capacity
+        && kind == "outside"
+        && target.active
+        && target.role == "admin"
+        && let Some(message) = admin_change_refusal(org_admins, hosts, user_id, AdminChange::Demote)
+    {
+        return Err(PdmError::Conflict(message.into()));
+    }
+    let user = sqlx::query_as::<_, User>(
+        "UPDATE users SET kind = $2, role = CASE WHEN $2 = 'outside' THEN 'viewer' ELSE role END
+         WHERE id = $1 AND org_id = $3
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(user_id)
+    .bind(kind)
+    .bind(org_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if kind == "staff" {
+        sqlx::query("DELETE FROM project_members WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    }
+    // Leaver sync (SCIM) links only staff. An account that becomes outside loses its link, in this
+    // transaction (see `scim`).
+    if kind == "outside" {
+        crate::scim::clear_links_to_user(&mut tx, user_id).await?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(user)
+}
+
+/// Something an outside account asks for by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideTarget {
+    Project(Uuid),
+    Item(Uuid),
+    Version(Uuid),
+}
+
+/// The project of `target`, when the outside account `user_id` may see it. The project must be
+/// in the organization, live (not archived), and the account must be one of its members. The
+/// item and the version must also be live. `None` otherwise, whether the id does not exist or
+/// the account may not see it.
+pub async fn outside_project_of(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    target: OutsideTarget,
+) -> Result<Option<Uuid>, PdmError> {
+    let (sql, id) = match target {
+        OutsideTarget::Project(id) => (
+            "SELECT p.id FROM projects p
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE p.id = $1 AND p.org_id = $2 AND p.archived_at IS NULL",
+            id,
+        ),
+        OutsideTarget::Item(id) => (
+            "SELECT p.id FROM items i
+             JOIN projects p ON p.id = i.project_id
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE i.id = $1 AND i.org_id = $2 AND p.org_id = $2
+               AND i.archived_at IS NULL AND p.archived_at IS NULL",
+            id,
+        ),
+        OutsideTarget::Version(id) => (
+            "SELECT p.id FROM file_versions v
+             JOIN files f ON f.id = v.file_id
+             JOIN items i ON i.id = f.item_id
+             JOIN projects p ON p.id = i.project_id
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE v.id = $1 AND i.org_id = $2 AND p.org_id = $2
+               AND i.archived_at IS NULL AND p.archived_at IS NULL",
+            id,
+        ),
+    };
+    sqlx::query_scalar::<_, Uuid>(sql)
+        .bind(id)
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The live projects an outside account is a member of, by name.
+pub async fn outside_projects(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<Project>, PdmError> {
+    sqlx::query_as::<_, Project>(
+        "SELECT p.id, p.org_id, p.name, p.description, p.created_at, p.archived_at, p.image_data,
+                p.main_assembly_id
+         FROM projects p
+         JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
+         WHERE p.org_id = $1 AND p.archived_at IS NULL
+         ORDER BY p.name",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The members of a project, which are outside accounts, by email. `None` when the project is not
+/// in the organization.
+pub async fn list_project_members(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<Vec<ProjectMember>>, PdmError> {
+    if get_project(pool, project_id, org_id).await?.is_none() {
+        return Ok(None);
+    }
+    sqlx::query_as::<_, ProjectMember>(
+        "SELECT u.id AS user_id, u.email, u.display_name, u.kind, u.active, m.granted_by,
+                m.granted_at
+         FROM project_members m JOIN users u ON u.id = m.user_id
+         WHERE m.project_id = $1 AND u.org_id = $2
+         ORDER BY u.email",
+    )
+    .bind(project_id)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map(Some)
+    .map_err(PdmError::Db)
+}
+
+/// Make an outside account a member of a project. Returns `Ok(false)` when it already was one.
+/// Staff accounts are refused, because they see every project.
+pub async fn add_project_member(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+    granted_by: Uuid,
+) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM projects WHERE id = $1 AND org_id = $2")
+        .bind(project_id)
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("project {project_id}")))?;
+    // Locked, so that a change of the account to staff cannot run between this check and the insert.
+    let kind = sqlx::query_scalar::<_, String>(
+        "SELECT kind FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    if kind != "outside" {
+        return Err(PdmError::Validation(
+            "staff accounts see every project. Project members are outside accounts.".into(),
+        ));
+    }
+    let added = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO project_members (project_id, user_id, granted_by) VALUES ($1, $2, $3)
+         ON CONFLICT (project_id, user_id) DO NOTHING RETURNING user_id",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .bind(granted_by)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .is_some();
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(added)
+}
+
+/// Remove an account from the members of a project. Returns `Ok(false)` when it was not one.
+pub async fn remove_project_member(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM project_members m USING projects p
+         WHERE m.project_id = p.id AND p.org_id = $1 AND m.project_id = $2 AND m.user_id = $3",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// A project whose name has no key (see migration 0051): the admin list of name problems.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemProject {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// A folder whose name has no key (see migration 0051).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemFolder {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+}
+
+/// An item whose path has no key (see migration 0051). `file_name` is null when the item has no
+/// file record. `folder_beside` is true when a folder with the file name sits in the item's place.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemItem {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub folder_id: Option<Uuid>,
+    pub file_name: Option<String>,
+    pub folder_beside: bool,
+}
+
+/// The rows with no name key in one organization, for the admin list `GET /paths/problems`.
+#[derive(Debug, Clone, Default)]
+pub struct NameProblems {
+    pub projects: Vec<NameProblemProject>,
+    pub folders: Vec<NameProblemFolder>,
+    pub items: Vec<NameProblemItem>,
+}
+
+pub async fn list_name_problems(pool: &PgPool, org_id: Uuid) -> Result<NameProblems, PdmError> {
+    let projects = sqlx::query_as::<_, NameProblemProject>(
+        "SELECT id, name FROM projects WHERE org_id = $1 AND name_key IS NULL ORDER BY name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let folders = sqlx::query_as::<_, NameProblemFolder>(
+        "SELECT id, project_id, parent_id, name FROM folders
+          WHERE org_id = $1 AND name_key IS NULL ORDER BY project_id, name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let items = sqlx::query_as::<_, NameProblemItem>(
+        "SELECT i.id, i.project_id, i.folder_id, f.filename AS file_name,
+                (f.filename IS NOT NULL AND f.filename <> '' AND EXISTS (
+                    SELECT 1 FROM folders fo
+                     WHERE fo.project_id = i.project_id
+                       AND fo.parent_id IS NOT DISTINCT FROM i.folder_id
+                       AND lower(fo.name) = lower(f.filename))) AS folder_beside
+           FROM items i JOIN files f ON f.item_id = i.id
+          WHERE i.org_id = $1 AND i.path_key IS NULL AND f.filename <> ''
+          ORDER BY i.project_id, i.created_at, i.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(NameProblems { projects, folders, items })
+}
+
 pub async fn list_folders(
     pool: &PgPool,
     org_id: Uuid,
@@ -1935,8 +3195,9 @@ pub struct PaginationParams {
 
 /// Normalize `page`/`limit` into sane defaults (page 1, limit 50, cap 200).
 pub fn pagination(page: Option<u32>, limit: Option<u32>) -> (u32, u32) {
-    let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
+    // Keeps (page - 1) * limit inside u32, so the offset never overflows.
+    let page = page.unwrap_or(1).clamp(1, u32::MAX / limit);
     (page, limit)
 }
 
@@ -2008,7 +3269,7 @@ pub async fn list_items_paginated(
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let sort_col = match sort.unwrap_or("part_number") {
         "created_at" => "i.created_at",
@@ -2652,16 +3913,32 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
     let item = get_item(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {id}")))?;
-    let res = sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
+    let res = match sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
         .execute(pool)
         .await
-        .map_err(PdmError::Db)?;
+    {
+        Ok(res) => res,
+        Err(e) if is_version_reference_violation(&e) => {
+            return Err(PdmError::conflict_because(
+                "version_in_use",
+                "a version of this item is used by another item: delete that item first",
+            ));
+        }
+        Err(e) => return Err(PdmError::Db(e)),
+    };
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {id}")));
     }
     Ok(item)
+}
+
+/// Is `err` the refusal to delete a version that another version uses? The check is deferred, so
+/// it can fail at commit, and the constraint name tells it apart from the other foreign keys.
+fn is_version_reference_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error().and_then(|db| db.constraint())
+        == Some("version_references_to_version_id_fkey")
 }
 
 // ── Lifecycle state machine ──────────────────────────────────────────────
@@ -2958,13 +4235,35 @@ pub struct CheckedIn {
     pub file: FileRecord,
     pub previous_head: Option<FileVersion>,
     pub version: FileVersion,
+    /// The renewed lease, when the check-in kept it. `None` when the lease was released.
+    pub lock: Option<FileLock>,
+}
+
+/// Who checks in, and what happens to the lease afterwards.
+pub struct CheckinLease<'a> {
+    /// The holder's workstation. `None` checks the user only (an old client).
+    pub workstation: Option<&'a str>,
+    /// The holder's session id ("" when none).
+    pub session: &'a str,
+    /// Keep the lease, renewed, with the new version as its base.
+    pub keep: bool,
+    pub lease_hours: i64,
+}
+
+/// What a check-in found under the item's lease row lock.
+pub enum CheckinResult {
+    /// No live lease: nothing was written.
+    NoActiveCheckout,
+    /// A live lease that this check-in does not hold: nothing was written.
+    HeldElsewhere(FileLock),
+    Done(Box<CheckedIn>),
 }
 
 /// A check-in as one transaction. The item's lease row is locked first, so check-ins of one item
-/// run one at a time. Inside it the lease must be live and the caller's, the base must be the head,
-/// and the version is written and the lease released together. Parallel check-ins now give one new
-/// version and "no active checkout" for the rest; before, they all passed the lease check and then
-/// clashed on the version number (a 500).
+/// run one at a time. Inside it the lease must be live and held by the caller, the base must be the
+/// head, and the version is written and the lease released (or kept) together. Parallel check-ins
+/// now give one new version and "no active checkout" for the rest; before, they all passed the
+/// lease check and then clashed on the version number (a 500).
 #[allow(clippy::too_many_arguments)]
 pub async fn checkin_version(
     pool: &PgPool,
@@ -2977,21 +4276,22 @@ pub async fn checkin_version(
     commit_message: &str,
     native_format: &str,
     new_version: bool,
-) -> Result<CheckedIn, PdmError> {
+    lease: &CheckinLease<'_>,
+    references: &[pdm_core::VersionReference],
+) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
-    let holder: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE",
-    )
+    let lock = sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE"
+    ))
     .bind(item_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    match holder {
-        None => return Err(PdmError::Conflict("no active checkout".into())),
-        Some(h) if h != user_id => {
-            return Err(PdmError::Conflict("lock held by another user".into()));
-        }
-        Some(_) => {}
+    let Some(lock) = lock else {
+        return Ok(CheckinResult::NoActiveCheckout);
+    };
+    if !pdm_core::checkin_allowed(&lock, user_id, lease.workstation, lease.session) {
+        return Ok(CheckinResult::HeldElsewhere(lock));
     }
     // The file record is made on the first check-in.
     sqlx::query(
@@ -3029,8 +4329,8 @@ pub async fn checkin_version(
         Some(h) => (h.seq + 1, h.version, h.revision + 1),
     };
     let version = sqlx::query_as::<_, FileVersion>(
-        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, workstation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
@@ -3045,17 +4345,53 @@ pub async fn checkin_version(
     .bind(commit_message)
     .bind(previous_head.as_ref().map(|v| v.id))
     .bind(native_format)
+    .bind(lease.workstation)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
-        .bind(item_id)
-        .bind(user_id)
+    // The references are written with the version, in the same transaction. Their versions were
+    // checked to exist before this call.
+    if !references.is_empty() {
+        let to: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
+        let kinds: Vec<String> = references.iter().map(|r| r.kind.clone()).collect();
+        let occurrences: Vec<i32> = references.iter().map(|r| r.occurrences).collect();
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
+             SELECT $1, t.id, t.k, t.n FROM unnest($2::uuid[], $3::text[], $4::int4[]) AS t(id, k, n)",
+        )
+        .bind(version.id)
+        .bind(&to)
+        .bind(&kinds)
+        .bind(&occurrences)
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
+    }
+    // The lease is the one this check-in read (by its row id), so a lease that someone else took
+    // meanwhile is never touched.
+    let kept = if lease.keep {
+        Some(
+            sqlx::query_as::<_, FileLock>(&format!(
+                "UPDATE file_locks SET base_version_id = $2, lease_expires_at = now() + $3
+                 WHERE id = $1 RETURNING {LOCK_COLUMNS}"
+            ))
+            .bind(lock.id)
+            .bind(version.id)
+            .bind(Duration::hours(lease.lease_hours))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        )
+    } else {
+        sqlx::query("DELETE FROM file_locks WHERE id = $1")
+            .bind(lock.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        None
+    };
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(CheckedIn { file, previous_head, version })
+    Ok(CheckinResult::Done(Box::new(CheckedIn { file, previous_head, version, lock: kept })))
 }
 
 pub async fn get_head_version(
@@ -3089,28 +4425,36 @@ pub async fn list_versions(pool: &PgPool, file_id: Uuid) -> Result<Vec<FileVersi
     .map_err(PdmError::Db)
 }
 
-/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
-pub async fn list_version_details(
-    pool: &PgPool,
-    file_id: Uuid,
-) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
-    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(
-        "SELECT v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id, v.committed_at,
-                v.commit_message, v.base_version_id, v.native_format,
+/// The columns of a [`pdm_core::VersionDetail`]. `v` is the version, `b` its blob, `f` its file and
+/// `au` its author, as [`VERSION_DETAIL_JOINS`] names them.
+const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id,
+                v.committed_at, v.commit_message, v.base_version_id, v.native_format,
                 b.sha256, b.size_bytes, v.thumbnail_sha256,
                 v.thumbnail_error,
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
-                f.mime_type, f.filename,
-                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name
-         FROM file_versions v
+                f.mime_type, f.filename, v.workstation,
+                (SELECT COUNT(DISTINCT uf.item_id) FROM version_references r
+                   JOIN file_versions uv ON uv.id = r.to_version_id
+                   JOIN files uf ON uf.id = uv.file_id
+                  WHERE r.from_version_id = v.id) AS reference_items,
+                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
+
+/// The tables of [`VERSION_DETAIL_COLUMNS`].
+const VERSION_DETAIL_JOINS: &str = "FROM file_versions v
          JOIN file_blobs b ON b.id = v.blob_id
          JOIN files f ON f.id = v.file_id
-         LEFT JOIN users au ON au.id = v.author_id
-         WHERE v.file_id = $1
-         ORDER BY v.seq DESC",
-    )
+         LEFT JOIN users au ON au.id = v.author_id";
+
+/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
+pub async fn list_version_details(
+    pool: &PgPool,
+    file_id: Uuid,
+) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
+    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS} WHERE v.file_id = $1 ORDER BY v.seq DESC"
+    ))
     .bind(file_id)
     .fetch_all(pool)
     .await
@@ -3119,6 +4463,109 @@ pub async fn list_version_details(
         version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
     }
     Ok(versions)
+}
+
+/// One version in the detail shape of [`list_version_details`], if it exists in `org_id`.
+pub async fn get_version_detail(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+) -> Result<Option<pdm_core::VersionDetail>, PdmError> {
+    let found = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+         JOIN items i ON i.id = f.item_id
+         WHERE v.id = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(found.map(|mut version| {
+        version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
+        version
+    }))
+}
+
+/// The ids of `version_ids` that are versions of `org_id` and exist. A missing version, and one of
+/// another organization, is not in the answer.
+pub async fn version_ids_in_org(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_ids: &[Uuid],
+) -> Result<Vec<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT v.id FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE v.id = ANY($1) AND i.org_id = $2",
+    )
+    .bind(version_ids)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// One reference of a version, seen from the other end: the item and version it names, and how it
+/// is used. `version` is the version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct VersionRefEnd {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
+    pub kind: String,
+    pub occurrences: i32,
+}
+
+/// One page of the references of `version_id`, with the total. With `outgoing`, these are the
+/// versions it uses. Otherwise they are the versions that use it. Every row keeps to `org_id`.
+pub async fn version_reference_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+    outgoing: bool,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<VersionRefEnd>, i64), PdmError> {
+    // The column names come from this list only, never from a request.
+    let (own, other) = if outgoing {
+        ("from_version_id", "to_version_id")
+    } else {
+        ("to_version_id", "from_version_id")
+    };
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let rows = sqlx::query_as::<_, VersionRefEnd>(&format!(
+        "SELECT i.id AS item_id, i.part_number AS item_number, r.{other} AS version_id,
+                v.seq AS version, r.kind, r.occurrences
+           FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2
+          ORDER BY i.part_number, i.id, v.seq, r.{other}
+          OFFSET $3 LIMIT $4"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .bind(offset)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((rows, total))
 }
 
 pub async fn get_version(pool: &PgPool, id: Uuid) -> Result<Option<FileVersion>, PdmError> {
@@ -3337,66 +4784,108 @@ pub async fn store_thumbnail(
 
 // ── Locks ────────────────────────────────────────────────────────────────
 
+/// The lease columns, in the order `FileLock` reads them.
+const LOCK_COLUMNS: &str =
+    "id, item_id, user_id, workstation, session, base_version_id, acquired_at, lease_expires_at";
+
+/// Take the item's lease for one holder (user, workstation and session), or renew it.
+///
+/// Returns `None` when another holder has the lease and it is live. The holder that has it renews
+/// it: the end moves on, and `acquired_at` and the base stay. An ended lease goes to whoever asks
+/// next, with a new start and `base_version_id` as its base. A new holder gets a new row id, so a
+/// later release by row id cannot remove the lease of that holder.
 pub async fn acquire_lock(
     pool: &PgPool,
     item_id: Uuid,
     user_id: Uuid,
     workstation: &str,
+    session: &str,
     base_version_id: Option<Uuid>,
     lease_hours: i64,
-) -> Result<FileLock, PdmError> {
+) -> Result<Option<FileLock>, PdmError> {
     let lease = Duration::hours(lease_hours);
-    let row = sqlx::query_as::<_, FileLock>(
-        "INSERT INTO file_locks (item_id, user_id, workstation, base_version_id, lease_expires_at)
-         VALUES ($1, $2, $3, $4, now() + $5)
+    // `same` is true when the live row is this holder's. In ON CONFLICT ... DO UPDATE,
+    // `file_locks.*` is the row as it was, and `EXCLUDED.*` is the row we tried to insert.
+    let same = "file_locks.lease_expires_at > now()
+                AND file_locks.user_id = EXCLUDED.user_id
+                AND file_locks.workstation = EXCLUDED.workstation
+                AND file_locks.session = EXCLUDED.session";
+    let sql = format!(
+        "INSERT INTO file_locks (item_id, user_id, workstation, session, base_version_id, lease_expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + $6)
          ON CONFLICT (item_id) DO UPDATE
-           SET user_id = EXCLUDED.user_id,
+           SET id = CASE WHEN {same} THEN file_locks.id ELSE gen_random_uuid() END,
+               acquired_at = CASE WHEN {same} THEN file_locks.acquired_at ELSE now() END,
+               base_version_id = CASE WHEN {same} THEN file_locks.base_version_id
+                                      ELSE EXCLUDED.base_version_id END,
+               user_id = EXCLUDED.user_id,
                workstation = EXCLUDED.workstation,
-               base_version_id = EXCLUDED.base_version_id,
-               acquired_at = now(),
+               session = EXCLUDED.session,
                lease_expires_at = EXCLUDED.lease_expires_at
-           WHERE file_locks.lease_expires_at < now() OR file_locks.user_id = EXCLUDED.user_id
-         RETURNING id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at",
-    )
-    .bind(item_id)
-    .bind(user_id)
-    .bind(workstation)
-    .bind(base_version_id)
-    .bind(lease)
-    .fetch_optional(pool)
-    .await
-    .map_err(PdmError::Db)?;
-
-    match row {
-        Some(lock) => Ok(lock),
-        None => Err(PdmError::Conflict("item is locked by another user".into())),
-    }
-}
-
-pub async fn release_lock(pool: &PgPool, item_id: Uuid, user_id: Uuid) -> Result<(), PdmError> {
-    let result = sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
+           WHERE file_locks.lease_expires_at <= now()
+              OR (file_locks.user_id = EXCLUDED.user_id
+                  AND file_locks.workstation = EXCLUDED.workstation
+                  AND file_locks.session = EXCLUDED.session)
+         RETURNING {LOCK_COLUMNS}"
+    );
+    sqlx::query_as::<_, FileLock>(&sql)
         .bind(item_id)
         .bind(user_id)
-        .execute(pool)
+        .bind(workstation)
+        .bind(session)
+        .bind(base_version_id)
+        .bind(lease)
+        .fetch_optional(pool)
         .await
-        .map_err(PdmError::Db)?;
-    if result.rows_affected() == 0 {
-        return Err(PdmError::Conflict(
-            "lock not found or owned by another user".into(),
-        ));
-    }
-    Ok(())
+        .map_err(PdmError::Db)
 }
 
+/// The live lease on the item, if any.
 pub async fn get_lock(pool: &PgPool, item_id: Uuid) -> Result<Option<FileLock>, PdmError> {
-    sqlx::query_as::<_, FileLock>(
-        "SELECT id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at
-             FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+    sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()"
+    ))
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Who holds a live lease, for a refusal that names them.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct LeaseHolder {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub session: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+pub async fn get_lease_holder(pool: &PgPool, item_id: Uuid) -> Result<Option<LeaseHolder>, PdmError> {
+    sqlx::query_as::<_, LeaseHolder>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.session,
+                l.acquired_at, l.lease_expires_at
+             FROM file_locks l JOIN users u ON u.id = l.user_id
+             WHERE l.item_id = $1 AND l.lease_expires_at > now()",
     )
     .bind(item_id)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// Delete one lease row by its id. Returns false when the row is gone already. A lease that another
+/// holder took meanwhile has a new row id, so it stays.
+pub async fn delete_lock(pool: &PgPool, lock_id: Uuid) -> Result<bool, PdmError> {
+    let result = sqlx::query("DELETE FROM file_locks WHERE id = $1")
+        .bind(lock_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(result.rows_affected() > 0)
 }
 
 // ── Audit ────────────────────────────────────────────────────────────────
@@ -3947,7 +5436,7 @@ pub async fn home_dashboard(
 
 // ── Jobs ─────────────────────────────────────────────────────────────────
 
-const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note";
+const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note, cancel_requested";
 
 pub async fn enqueue_job(
     pool: &PgPool,
@@ -4068,6 +5557,60 @@ pub async fn get_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// End a job the org can still end. A `queued` job is settled to `cancelled` at
+/// once; a `running` job keeps its status and gets `cancel_requested`, which
+/// the worker's watchdog honours by killing its work and settling it via
+/// `finalize_cancelled_job`. Terminal jobs match nothing, so the caller gets
+/// `None` for both a foreign/missing job and one that just finished.
+pub async fn cancel_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET
+           status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+           cancel_requested = CASE WHEN status = 'running' THEN true ELSE cancel_requested END,
+           progress = CASE WHEN status = 'queued' THEN NULL ELSE progress END,
+           progress_note = CASE
+                WHEN status = 'queued' THEN 'Ended'
+                WHEN status = 'running' THEN 'Ending…'
+                ELSE progress_note END,
+           updated_at = now()
+         WHERE id = $1 AND org_id = $2 AND status IN ('queued', 'running')
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Settle a running job the org asked to end. Fails (`false`) when the job left
+/// `running` first or was not asked to be ended — its real outcome stands.
+pub async fn finalize_cancelled_job(pool: &PgPool, job_id: Uuid) -> Result<bool, PdmError> {
+    let n = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', cancel_requested = false, last_error = '',
+                 progress = NULL, progress_note = 'Ended', updated_at = now()
+          WHERE id = $1 AND status = 'running' AND cancel_requested",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(n.rows_affected() > 0)
+}
+
+/// Whether an end request is pending on a job row (set only while a running
+/// job waits for the worker to kill its work).
+pub async fn job_cancel_requested(pool: &PgPool, job_id: Uuid) -> Result<bool, PdmError> {
+    Ok(
+        sqlx::query_scalar("SELECT cancel_requested FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?
+            .unwrap_or(false),
+    )
 }
 
 /// Recent jobs for an organization (dashboard "processing jobs" widget).
@@ -4351,6 +5894,20 @@ async fn next_label_in(conn: &mut sqlx::PgConnection, item_id: Uuid) -> Result<S
 pub async fn next_revision_label(pool: &PgPool, item_id: Uuid) -> Result<String, PdmError> {
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
     next_label_in(&mut conn, item_id).await
+}
+
+/// Resolve the immutable version pinned by a release label on this item.
+pub async fn released_version_id(
+    pool: &PgPool,
+    item_id: Uuid,
+    label: &str,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar("SELECT version_id FROM file_revisions WHERE item_id = $1 AND label = $2")
+        .bind(item_id)
+        .bind(label)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
 }
 
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
@@ -4763,7 +6320,7 @@ pub async fn list_approval_requests(
     page: u32,
     limit: u32,
 ) -> Result<Paginated<pdm_core::ApprovalRequestSummary>, PdmError> {
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     // A request naming another organization's item is left out.
     let mut where_clauses: Vec<String> = vec![format!("ar.org_id = $1 AND {OWN_ITEM_REQUEST}")];
@@ -5639,6 +7196,9 @@ pub async fn list_cam_projects(pool: &PgPool, org_id: Uuid) -> Result<Vec<CamPro
     .map_err(PdmError::Db)
 }
 
+/// Create a CAM project under a setup. `generator` and `generator_version` name the CAM client
+/// that makes its programs. Both are optional, and each is checked like an NC program's.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_cam_project(
     pool: &PgPool,
     org_id: Uuid,
@@ -5646,30 +7206,301 @@ pub async fn create_cam_project(
     name: &str,
     source: Option<&str>,
     tool_ids: &[Uuid],
+    generator: Option<&str>,
+    generator_version: Option<&str>,
 ) -> Result<CamProject, PdmError> {
+    let prov = check_nc_provenance(&NcProgramProvenance {
+        generator: generator.map(str::to_string),
+        generator_version: generator_version.map(str::to_string),
+        ..Default::default()
+    })?;
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
     let mut refs = vec![OrgRef::MfgSetup(mfg_setup_id)];
     refs.extend(tool_ids.iter().copied().map(OrgRef::Tool));
     require_org_refs(&mut conn, org_id, &refs).await?;
     sqlx::query_as::<_, CamProject>(
-        "INSERT INTO cam_projects (org_id, mfg_setup_id, name, source, tool_ids)
-         VALUES ($1,$2,$3,$4,$5) RETURNING *",
+        "INSERT INTO cam_projects (org_id, mfg_setup_id, name, source, tool_ids,
+            generator, generator_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
     )
     .bind(org_id)
     .bind(mfg_setup_id)
     .bind(name)
     .bind(source)
     .bind(tool_ids)
+    .bind(&prov.generator)
+    .bind(&prov.generator_version)
     .fetch_one(&mut *conn)
     .await
     .map_err(PdmError::Db)
 }
 
-pub async fn list_nc_programs(pool: &PgPool, org_id: Uuid) -> Result<Vec<NcProgram>, PdmError> {
-    sqlx::query_as::<_, NcProgram>(
-        "SELECT * FROM nc_programs WHERE org_id = $1 ORDER BY created_at DESC",
+// ── CAM project events ──────────────────────────────────────────────────
+
+/// The event names a CAM project event may hold.
+pub const CAM_EVENTS: [&str; 2] = ["built", "refreshed"];
+
+/// The earliest `happened_at`, Unix seconds (2020-01-01 UTC).
+const CAM_EVENT_EARLIEST: i64 = 1_577_836_800;
+
+/// A build or refresh of a CAM project as the client sends it (`POST /cam-projects/{id}/events`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CamProjectEventIn {
+    /// Made by the client: sending it again is the same record.
+    pub id: Uuid,
+    /// `built` or `refreshed`.
+    pub event: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    /// The input versions the project used. The same shape and checks as an NC program's.
+    #[serde(default)]
+    pub inputs: Vec<NcProgramInputIn>,
+    /// Messages the client raised while it built the project.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// When the client made the event, Unix seconds.
+    pub happened_at: i64,
+}
+
+/// A CAM project event as stored. `outdated` is true when the item has a newer version than the
+/// event's version, or an input has a newer version than its pinned one.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CamProjectEvent {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub cam_project_id: Uuid,
+    pub event: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    pub inputs: serde_json::Value,
+    pub warnings: Vec<String>,
+    pub by_user: Option<Uuid>,
+    pub happened_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    pub outdated: bool,
+}
+
+/// The stored event with its `outdated` flag. Each version is compared with the newer versions of
+/// its own file, by `seq`.
+const CAM_EVENT_SELECT: &str = "SELECT e.id, e.org_id, e.cam_project_id, e.event, e.item_id,
+    e.file_version_id, e.sha256, e.inputs, e.warnings, e.by_user, e.happened_at, e.received_at,
+    (EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = fv.file_id AND v.seq > fv.seq)
+     OR EXISTS (SELECT 1 FROM jsonb_array_elements(e.inputs) AS j
+                  JOIN file_versions pv ON pv.id = (j->>'file_version_id')::uuid
+                 WHERE EXISTS (SELECT 1 FROM file_versions v
+                                WHERE v.file_id = pv.file_id AND v.seq > pv.seq))) AS outdated
+  FROM cam_project_events e
+  JOIN file_versions fv ON fv.id = e.file_version_id";
+
+/// The 409 for a CAM project event id that another project or organization holds.
+fn cam_event_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this CAM project event id is taken. Make a new one")
+}
+
+/// Check a CAM project event that needs no database. Returns the cleaned warnings and inputs, in
+/// the same shape an NC program uses. `now` is the server time.
+pub fn check_cam_project_event(
+    input: &CamProjectEventIn,
+    now: DateTime<Utc>,
+) -> Result<NcProgramProvenance, PdmError> {
+    if !CAM_EVENTS.contains(&input.event.as_str()) {
+        return Err(PdmError::Validation("the event must be built or refreshed".into()));
+    }
+    let sha = input.sha256.to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PdmError::Validation(
+            "the sha256 must be 64 hexadecimal characters".into(),
+        ));
+    }
+    if input.happened_at < CAM_EVENT_EARLIEST
+        || input.happened_at > now.timestamp() + Duration::days(1).num_seconds()
+    {
+        return Err(PdmError::Validation("happened_at is outside the expected range".into()));
+    }
+    check_nc_provenance(&NcProgramProvenance {
+        id: None,
+        generator: None,
+        generator_version: None,
+        warnings: input.warnings.clone(),
+        inputs: input.inputs.clone(),
+        checks: Vec::new(),
+    })
+}
+
+/// One stored event by id, in this organization.
+async fn fetch_cam_project_event(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<CamProjectEvent>, PdmError> {
+    sqlx::query_as::<_, CamProjectEvent>(&format!("{CAM_EVENT_SELECT} WHERE e.org_id = $1 AND e.id = $2"))
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Record a build or refresh of a CAM project. The bool is true when this id was recorded before
+/// for the same project, and then nothing changes. The version must be a version of the setup's
+/// item, and its digest must be `sha256`. A refresh moves the setup to the new version. The event
+/// and the setup move happen in one transaction. NotFound when the project is not in the
+/// organization.
+pub async fn record_cam_project_event(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    by_user: Uuid,
+    input: &CamProjectEventIn,
+    now: DateTime<Utc>,
+) -> Result<(CamProjectEvent, bool), PdmError> {
+    let prov = check_cam_project_event(input, now)?;
+    let sha = input.sha256.to_ascii_lowercase();
+    let happened_at = DateTime::<Utc>::from_timestamp(input.happened_at, 0)
+        .ok_or_else(|| PdmError::Validation("happened_at isn't a time".into()))?;
+    if let Some(existing) = fetch_cam_project_event(pool, org_id, input.id).await? {
+        return if existing.cam_project_id == project_id {
+            Ok((existing, true))
+        } else {
+            Err(cam_event_id_taken())
+        };
+    }
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let setup: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT p.mfg_setup_id, s.item_id FROM cam_projects p
+           JOIN mfg_setups s ON s.id = p.mfg_setup_id
+          WHERE p.org_id = $1 AND p.id = $2",
     )
     .bind(org_id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((setup_id, setup_item)) = setup else {
+        return Err(PdmError::NotFound(format!("CAM project {project_id}")));
+    };
+    if setup_item != input.item_id {
+        return Err(PdmError::Validation("the version is not of the setup's item".into()));
+    }
+    if let Some(reason) =
+        pinned_version_problem(&mut tx, org_id, input.item_id, input.file_version_id, &sha).await?
+    {
+        return Err(PdmError::Validation(reason.into()));
+    }
+    for (n, pinned) in prov.inputs.iter().enumerate() {
+        check_nc_program_input(&mut tx, org_id, n + 1, pinned).await?;
+    }
+    let inputs: Vec<serde_json::Value> = prov
+        .inputs
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "role": i.role,
+                "item_id": i.item_id,
+                "file_version_id": i.file_version_id,
+                "sha256": i.sha256,
+            })
+        })
+        .collect();
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO cam_project_events (id, org_id, cam_project_id, event, item_id, file_version_id,
+            sha256, inputs, warnings, by_user, happened_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(input.id)
+    .bind(org_id)
+    .bind(project_id)
+    .bind(&input.event)
+    .bind(input.item_id)
+    .bind(input.file_version_id)
+    .bind(&sha)
+    .bind(serde_json::Value::Array(inputs))
+    .bind(&prov.warnings)
+    .bind(by_user)
+    .bind(happened_at)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if inserted.is_none() {
+        // The id is stored already. Its row is read from the pool after this transaction ends.
+        drop(tx);
+        return match fetch_cam_project_event(pool, org_id, input.id).await? {
+            Some(row) if row.cam_project_id == project_id => Ok((row, true)),
+            _ => Err(cam_event_id_taken()),
+        };
+    }
+    if input.event == "refreshed" {
+        sqlx::query(
+            "UPDATE mfg_setups SET file_version_id = $1, updated_at = now()
+              WHERE id = $2 AND org_id = $3",
+        )
+        .bind(input.file_version_id)
+        .bind(setup_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    let row = fetch_cam_project_event(pool, org_id, input.id)
+        .await?
+        .ok_or_else(|| PdmError::Internal("the CAM project event was not stored".into()))?;
+    Ok((row, false))
+}
+
+/// The events of one CAM project, newest `happened_at` first. NotFound when the project is not in
+/// the organization.
+pub async fn list_cam_project_events(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Vec<CamProjectEvent>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM cam_projects WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("CAM project {project_id}")));
+    }
+    sqlx::query_as::<_, CamProjectEvent>(&format!(
+        "{CAM_EVENT_SELECT} WHERE e.org_id = $1 AND e.cam_project_id = $2
+         ORDER BY e.happened_at DESC, e.received_at DESC"
+    ))
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+pub async fn list_nc_programs(pool: &PgPool, org_id: Uuid) -> Result<Vec<NcProgram>, PdmError> {
+    list_nc_programs_filtered(pool, org_id, None, None).await
+}
+
+/// The NC programs of the organization, newest first. `item_id` and `cam_project_id` keep only
+/// the programs of that item or CAM project. None keeps every program.
+pub async fn list_nc_programs_filtered(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Option<Uuid>,
+    cam_project_id: Option<Uuid>,
+) -> Result<Vec<NcProgram>, PdmError> {
+    sqlx::query_as::<_, NcProgram>(
+        "SELECT * FROM nc_programs
+          WHERE org_id = $1
+            AND ($2::uuid IS NULL OR item_id = $2)
+            AND ($3::uuid IS NULL OR cam_project_id = $3)
+          ORDER BY created_at DESC",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(cam_project_id)
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
@@ -5687,6 +7518,17 @@ pub struct WhereUsed {
     pub nc_programs: Vec<WhereUsedNcProgram>,
     pub nests: Vec<WhereUsedNest>,
     pub production_jobs: Vec<WhereUsedJob>,
+    /// The items whose newest version uses a version of this item.
+    pub assemblies: Vec<WhereUsedAssembly>,
+}
+
+/// An item whose newest version uses a version of the item. `version` is that version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedAssembly {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
 }
 
 /// The most rows each where-used list returns.
@@ -5787,13 +7629,263 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)?;
+    let assemblies = where_used_assemblies(pool, org_id, item_id).await?;
     Ok(WhereUsed {
         nc_programs,
         nests,
         production_jobs,
+        assemblies,
     })
 }
 
+/// The items of `org_id` whose newest version uses a version of `item_id`. Each item is listed
+/// once, with the newest version that uses it. The list holds `WHERE_USED_LIMIT` rows, by part number.
+pub async fn where_used_assemblies(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<WhereUsedAssembly>, PdmError> {
+    sqlx::query_as::<_, WhereUsedAssembly>(
+        "SELECT a.item_id, a.item_number, a.version_id, a.version FROM (
+            SELECT DISTINCT ON (i.id) i.id AS item_id, i.part_number AS item_number,
+                   hv.id AS version_id, hv.seq AS version
+              FROM version_references r
+              JOIN file_versions used ON used.id = r.to_version_id
+              JOIN files uf ON uf.id = used.file_id
+              JOIN file_versions hv ON hv.id = r.from_version_id
+              JOIN files f ON f.id = hv.file_id
+              JOIN items i ON i.id = f.item_id
+             WHERE uf.item_id = $1 AND i.org_id = $2
+               AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
+             ORDER BY i.id, hv.seq DESC
+        ) a
+        ORDER BY a.item_number, a.item_id
+        LIMIT $3",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The CAM client that made an NC program, the messages it raised, and the input versions it
+/// used. A route fills it from the request. `Default` is a program with none of these.
+#[derive(Debug, Clone, Default)]
+pub struct NcProgramProvenance {
+    /// Made by the client: sending it again returns the stored program. None lets the server
+    /// make one.
+    pub id: Option<Uuid>,
+    pub generator: Option<String>,
+    pub generator_version: Option<String>,
+    pub warnings: Vec<String>,
+    pub inputs: Vec<NcProgramInputIn>,
+    /// The checks the client ran on the program. Empty when none.
+    pub checks: Vec<NcCheckIn>,
+}
+
+/// One check that the CAM client ran on an NC program, as the client sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcCheckIn {
+    /// The check name: 1 to 64 characters of a-z, 0-9 and underscore.
+    pub name: String,
+    pub passed: bool,
+    /// What the check found. Optional.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One check as a program stores it. `detail` is empty when none was given.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NcCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// The most checks one program holds.
+pub const NC_CHECKS_MAX: usize = 50;
+/// The longest check name, in characters.
+pub const NC_CHECK_NAME_MAX_CHARS: usize = 64;
+/// The longest check detail, in characters.
+pub const NC_CHECK_DETAIL_MAX_CHARS: usize = 2000;
+
+/// Check the checks of one NC program and return them as stored. The names are unique in the
+/// program. A detail keeps its line breaks and loses its outer spaces.
+pub fn check_nc_checks(checks: &[NcCheckIn]) -> Result<Vec<NcCheck>, PdmError> {
+    if checks.len() > NC_CHECKS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_CHECKS_MAX} checks"
+        )));
+    }
+    let mut stored: Vec<NcCheck> = Vec::with_capacity(checks.len());
+    for (n, check) in checks.iter().enumerate() {
+        let no = n + 1;
+        let name = check.name.as_str();
+        let name_len = name.chars().count();
+        if name_len == 0
+            || name_len > NC_CHECK_NAME_MAX_CHARS
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name must hold 1 to {NC_CHECK_NAME_MAX_CHARS} characters of a-z, 0-9 and underscore"
+            )));
+        }
+        if stored.iter().any(|other| other.name == name) {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name is already a check of this program"
+            )));
+        }
+        let detail = check.detail.as_deref().unwrap_or("").trim();
+        if detail.chars().count() > NC_CHECK_DETAIL_MAX_CHARS {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may hold at most {NC_CHECK_DETAIL_MAX_CHARS} characters"
+            )));
+        }
+        if detail.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may not hold control characters except line breaks"
+            )));
+        }
+        stored.push(NcCheck {
+            name: name.to_string(),
+            passed: check.passed,
+            detail: detail.to_string(),
+        });
+    }
+    Ok(stored)
+}
+
+/// One input version that a program was made from, as the client sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcProgramInputIn {
+    pub role: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+}
+
+/// The roles an input can have.
+pub const NC_INPUT_ROLES: [&str; 5] = ["post", "machine", "tool_library", "template", "setup"];
+/// The longest generator name or version, in characters.
+pub const NC_GENERATOR_MAX_CHARS: usize = 100;
+/// The most warnings one program holds.
+pub const NC_WARNINGS_MAX: usize = 64;
+/// The longest warning, in characters.
+pub const NC_WARNING_MAX_CHARS: usize = 2000;
+/// The most inputs one program holds.
+pub const NC_INPUTS_MAX: usize = 32;
+
+/// Check the provenance fields that need no database. Returns the cleaned copy: trimmed text,
+/// empty text as None, and lower-case digests.
+pub fn check_nc_provenance(prov: &NcProgramProvenance) -> Result<NcProgramProvenance, PdmError> {
+    let generator = clean_nc_text("the generator", prov.generator.as_deref(), NC_GENERATOR_MAX_CHARS)?;
+    let generator_version = clean_nc_text(
+        "the generator version",
+        prov.generator_version.as_deref(),
+        NC_GENERATOR_MAX_CHARS,
+    )?;
+    if prov.warnings.len() > NC_WARNINGS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_WARNINGS_MAX} warnings"
+        )));
+    }
+    let mut warnings = Vec::with_capacity(prov.warnings.len());
+    for warning in &prov.warnings {
+        let trimmed = warning.trim();
+        if trimmed.is_empty() {
+            return Err(PdmError::Validation("a warning may not be empty".into()));
+        }
+        if trimmed.chars().count() > NC_WARNING_MAX_CHARS {
+            return Err(PdmError::Validation(format!(
+                "a warning holds at most {NC_WARNING_MAX_CHARS} characters"
+            )));
+        }
+        if trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+            return Err(PdmError::Validation(
+                "a warning may not hold control characters except line breaks".into(),
+            ));
+        }
+        warnings.push(trimmed.to_string());
+    }
+    if prov.inputs.len() > NC_INPUTS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_INPUTS_MAX} inputs"
+        )));
+    }
+    let mut inputs: Vec<NcProgramInputIn> = Vec::with_capacity(prov.inputs.len());
+    for (n, input) in prov.inputs.iter().enumerate() {
+        let no = n + 1;
+        if !NC_INPUT_ROLES.contains(&input.role.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "input {no}: the role must be post, machine, tool_library, template or setup"
+            )));
+        }
+        let sha = input.sha256.to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PdmError::Validation(format!(
+                "input {no} ({}): the sha256 must be 64 hexadecimal characters",
+                input.role
+            )));
+        }
+        if inputs
+            .iter()
+            .any(|other| other.role == input.role && other.item_id == input.item_id)
+        {
+            return Err(PdmError::Validation(format!(
+                "input {no} ({}): the item is already an input in this role",
+                input.role
+            )));
+        }
+        inputs.push(NcProgramInputIn {
+            role: input.role.clone(),
+            item_id: input.item_id,
+            file_version_id: input.file_version_id,
+            sha256: sha,
+        });
+    }
+    let checks = check_nc_checks(&prov.checks)?
+        .into_iter()
+        .map(|c| NcCheckIn { name: c.name, passed: c.passed, detail: Some(c.detail) })
+        .collect();
+    Ok(NcProgramProvenance {
+        id: prov.id,
+        generator,
+        generator_version,
+        warnings,
+        inputs,
+        checks,
+    })
+}
+
+/// Trim an optional text field and check its length and control characters. Empty text is None.
+fn clean_nc_text(field: &str, value: Option<&str>, max_chars: usize) -> Result<Option<String>, PdmError> {
+    let trimmed = value.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(PdmError::Validation(format!(
+            "{field} may hold at most {max_chars} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(PdmError::Validation(format!("{field} may not hold control characters")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// The 409 for an NC program id that another item or organization holds.
+fn nc_program_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this NC program id is taken. Make a new one")
+}
+
+/// Record an NC program with its provenance and inputs, in one transaction. The bool is true
+/// when the program id was stored before for the same item, and then nothing changes. `by_user`
+/// is the user who records the program.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_nc_program(
     pool: &PgPool,
@@ -5806,8 +7898,14 @@ pub async fn create_nc_program(
     post_processor_id: Option<Uuid>,
     post_processor_version: Option<&str>,
     gcode_sha256: Option<&str>,
-) -> Result<NcProgram, PdmError> {
-    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    file_name: Option<&str>,
+    prov: &NcProgramProvenance,
+    by_user: Uuid,
+) -> Result<(NcProgram, bool), PdmError> {
+    let file_name = file_name.map(clean_nc_file_name).transpose()?;
+    let gcode_sha256 = gcode_sha256.map(str::to_ascii_lowercase);
+    let prov = check_nc_provenance(prov)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let mut refs = vec![OrgRef::Item(item_id)];
     refs.extend(file_version_id.map(|version_id| OrgRef::ItemVersion {
         item_id,
@@ -5817,12 +7915,19 @@ pub async fn create_nc_program(
     refs.extend(cam_project_id.map(OrgRef::CamProject));
     refs.extend(machine_id.map(OrgRef::Machine));
     refs.extend(post_processor_id.map(OrgRef::PostProcessor));
-    require_org_refs(&mut conn, org_id, &refs).await?;
-    sqlx::query_as::<_, NcProgram>(
-        "INSERT INTO nc_programs (org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
-            machine_id, post_processor_id, post_processor_version, gcode_sha256)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *",
+    require_org_refs(&mut tx, org_id, &refs).await?;
+    let checks = check_nc_checks(&prov.checks)?;
+    let checks_json =
+        serde_json::to_value(&checks).map_err(|e| PdmError::Internal(e.to_string()))?;
+    let failed_checks = checks.iter().filter(|c| !c.passed).count() as i32;
+    let inserted = sqlx::query_as::<_, NcProgram>(
+        "INSERT INTO nc_programs (id, org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
+            machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name,
+            generator, generator_version, warnings, created_by, checks, failed_checks)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         ON CONFLICT (id) DO NOTHING RETURNING *",
     )
+    .bind(prov.id)
     .bind(org_id)
     .bind(item_id)
     .bind(file_version_id)
@@ -5832,37 +7937,992 @@ pub async fn create_nc_program(
     .bind(post_processor_id)
     .bind(post_processor_version)
     .bind(gcode_sha256)
-    .fetch_one(&mut *conn)
+    .bind(file_name)
+    .bind(&prov.generator)
+    .bind(&prov.generator_version)
+    .bind(&prov.warnings)
+    .bind(by_user)
+    .bind(checks_json)
+    .bind(failed_checks)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(program) = inserted else {
+        // The id is stored already. It is a duplicate only for the same item in this organization.
+        // Another organization's row is never read here.
+        let stored = match prov.id {
+            Some(id) => sqlx::query_as::<_, NcProgram>(
+                "SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2",
+            )
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+            None => None,
+        };
+        return match stored {
+            Some(row) if row.item_id == item_id => Ok((row, true)),
+            _ => Err(nc_program_id_taken()),
+        };
+    };
+    for (n, input) in prov.inputs.iter().enumerate() {
+        check_nc_program_input(&mut tx, org_id, n + 1, input).await?;
+        sqlx::query(
+            "INSERT INTO nc_program_inputs (nc_program_id, role, item_id, file_version_id, sha256)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(program.id)
+        .bind(&input.role)
+        .bind(input.item_id)
+        .bind(input.file_version_id)
+        .bind(&input.sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok((program, false))
+}
+
+/// Check one input against the database: its item is in the organization, the version belongs
+/// to the item, and the version's blob digest is `sha256`. Each message names the input.
+async fn check_nc_program_input(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    no: usize,
+    input: &NcProgramInputIn,
+) -> Result<(), PdmError> {
+    let item_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE org_id = $1 AND id = $2)")
+            .bind(org_id)
+            .bind(input.item_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(PdmError::Db)?;
+    if !item_exists {
+        return Err(PdmError::Validation(format!(
+            "input {no} ({}): the item is not in this organization",
+            input.role
+        )));
+    }
+    match pinned_version_problem(conn, org_id, input.item_id, input.file_version_id, &input.sha256)
+        .await?
+    {
+        Some(reason) => Err(PdmError::Validation(format!("input {no} ({}): {reason}", input.role))),
+        None => Ok(()),
+    }
+}
+
+/// Why a pinned version is not right, or None when it is a version of the item in this
+/// organization and its blob digest is `sha256`. The text names the problem, not the input.
+async fn pinned_version_problem(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+    version_id: Uuid,
+    sha256: &str,
+) -> Result<Option<&'static str>, PdmError> {
+    let digest: Option<String> = sqlx::query_scalar(
+        "SELECT b.sha256 FROM file_versions fv
+           JOIN files f ON f.id = fv.file_id
+           JOIN file_blobs b ON b.id = fv.blob_id
+          WHERE fv.id = $1 AND f.item_id = $2 AND b.org_id = $3",
+    )
+    .bind(version_id)
+    .bind(item_id)
+    .bind(org_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(match digest {
+        None => Some("the version is not a version of the item"),
+        Some(d) if d.to_ascii_lowercase() != sha256 => Some("the sha256 is not the digest of the version"),
+        Some(_) => None,
+    })
+}
+
+/// One input of an NC program, with whether its item has a newer version than the pinned one.
+/// `current_version_id` is the item's newest version, NULL when the item has no file.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramInput {
+    pub role: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    pub version_seq: Option<i32>,
+    pub current_version_id: Option<Uuid>,
+    pub outdated: bool,
+}
+
+/// The inputs of one NC program, by role, then item. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_inputs(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramInput>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramInput>(
+        "SELECT i.role, i.item_id, i.file_version_id, i.sha256, fv.seq AS version_seq,
+                cur.id AS current_version_id, COALESCE(cur.seq > fv.seq, FALSE) AS outdated
+           FROM nc_program_inputs i
+           LEFT JOIN file_versions fv ON fv.id = i.file_version_id
+           LEFT JOIN files f ON f.item_id = i.item_id
+           LEFT JOIN LATERAL (
+               SELECT v.id, v.seq FROM file_versions v
+                WHERE v.file_id = f.id ORDER BY v.seq DESC LIMIT 1
+           ) cur ON TRUE
+          WHERE i.nc_program_id = $1
+          ORDER BY i.role, i.item_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
 
-pub async fn release_nc_program(
+/// The longest NC program file name, in characters.
+pub const NC_FILE_NAME_MAX_CHARS: usize = 255;
+
+/// Trim an NC program file name and check it. The name holds 1 to 255 characters and no slash,
+/// backslash or control character.
+pub fn clean_nc_file_name(name: &str) -> Result<String, PdmError> {
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > NC_FILE_NAME_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the file name must hold 1 to {NC_FILE_NAME_MAX_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return Err(PdmError::Validation(
+            "the file name may not hold a slash, a backslash or a control character".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// One NC program of the organization, or None.
+pub async fn get_nc_program(
     pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<NcProgram>, PdmError> {
+    sqlx::query_as::<_, NcProgram>("SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2")
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One row of the pull log: a download of an NC program's G-code file.
+/// `by_name` is the user's display name, or NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramPull {
+    pub id: i64,
+    pub sha256: String,
+    pub by_user: Option<Uuid>,
+    pub by_name: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Add one pull row for a download of an NC program's G-code file.
+pub async fn record_nc_program_pull(
+    pool: &PgPool,
+    org_id: Uuid,
+    nc_program_id: Uuid,
+    sha256: &str,
+    by_user: Option<Uuid>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO nc_program_pulls (org_id, nc_program_id, sha256, by_user)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(org_id)
+    .bind(nc_program_id)
+    .bind(sha256)
+    .bind(by_user)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(PdmError::Db)
+}
+
+/// The pull log of one NC program, newest first. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_pulls(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramPull>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramPull>(
+        "SELECT p.id, p.sha256, p.by_user, u.display_name AS by_name, p.at
+         FROM nc_program_pulls p
+         LEFT JOIN users u ON u.id = p.by_user AND u.org_id = p.org_id
+         WHERE p.org_id = $1 AND p.nc_program_id = $2
+         ORDER BY p.id DESC",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The most changed lines in one floor edit.
+pub const NC_FLOOR_EDIT_MAX_LINES: usize = 2000;
+
+/// The longest changed line, in characters.
+pub const NC_FLOOR_EDIT_LINE_MAX_CHARS: usize = 2000;
+
+/// The earliest `noticed_at`, Unix seconds (2020-01-01 UTC).
+const NC_FLOOR_EDIT_EARLIEST: i64 = 1_577_836_800;
+
+/// One changed line of a floor edit. `op` is `-` for a line of the pulled copy or `+` for a line
+/// of the edited copy. `at` is the line number in that copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NcFloorEditLine {
+    pub at: i64,
+    pub op: String,
+    pub text: String,
+}
+
+/// A floor edit as the client sends it (`POST /nc-programs/{id}/floor-edits`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcFloorEditIn {
+    /// Made by the client: sending it again is the same record.
+    pub id: Uuid,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub size_after: i64,
+    #[serde(default)]
+    pub lines: Option<Vec<NcFloorEditLine>>,
+    #[serde(default)]
+    pub lines_added: Option<i32>,
+    #[serde(default)]
+    pub lines_removed: Option<i32>,
+    #[serde(default)]
+    pub note: String,
+    /// When the client noticed the change, Unix seconds.
+    pub noticed_at: i64,
+    /// The computer that made the edit. Optional.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The user on that computer. Optional.
+    #[serde(default)]
+    pub os_user: Option<String>,
+    /// The name of the edited file, not its path. Optional.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// When the edited file was last changed, as an RFC 3339 time. Optional.
+    #[serde(default)]
+    pub file_modified_at: Option<DateTime<Utc>>,
+}
+
+/// A floor edit as stored. `recorded_by_name` is NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramFloorEdit {
+    pub id: Uuid,
+    pub nc_program_id: Uuid,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub size_after: i64,
+    pub lines: Option<serde_json::Value>,
+    pub lines_added: Option<i32>,
+    pub lines_removed: Option<i32>,
+    pub note: String,
+    pub noticed_at: DateTime<Utc>,
+    pub recorded_by: Option<Uuid>,
+    pub recorded_by_name: Option<String>,
+    pub received_at: DateTime<Utc>,
+    /// The computer that made the edit. Empty when not given.
+    pub workstation: String,
+    /// The user on that computer. Empty when not given.
+    pub os_user: String,
+    /// The name of the edited file. Empty when not given.
+    pub file_name: String,
+    /// When the edited file was last changed. NULL when not given.
+    pub file_modified_at: Option<DateTime<Utc>>,
+}
+
+/// Check the computer, the user and the file name of a floor edit. Returns them trimmed, as
+/// (workstation, os_user, file_name). The text checks are the lease checks. An empty file name
+/// is allowed.
+pub fn check_nc_floor_edit_origin(input: &NcFloorEditIn) -> Result<(String, String, String), PdmError> {
+    let workstation = lease_text(input.workstation.as_deref(), "the workstation")?;
+    let os_user = lease_text(input.os_user.as_deref(), "the OS user")?;
+    let file_name = input.file_name.as_deref().unwrap_or("").trim().to_string();
+    if file_name.chars().count() > NC_FILE_NAME_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the file name may hold at most {NC_FILE_NAME_MAX_CHARS} characters"
+        )));
+    }
+    if file_name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return Err(PdmError::Validation(
+            "the file name may not hold a slash, a backslash or a control character".into(),
+        ));
+    }
+    Ok((workstation, os_user, file_name))
+}
+
+/// Check a floor edit that needs no database. Returns the trimmed note. `now` is the server time.
+pub fn check_nc_floor_edit(input: &NcFloorEditIn, now: DateTime<Utc>) -> Result<String, PdmError> {
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(&input.sha256_before) || !hex(&input.sha256_after) {
+        return Err(PdmError::Validation(
+            "both digests must be 64 hexadecimal characters".into(),
+        ));
+    }
+    if input.size_after < 0 {
+        return Err(PdmError::Validation("the size after the edit can't be negative".into()));
+    }
+    if input.lines_added.is_some_and(|n| n < 0) || input.lines_removed.is_some_and(|n| n < 0) {
+        return Err(PdmError::Validation("line counts can't be negative".into()));
+    }
+    if let Some(lines) = &input.lines {
+        if lines.len() > NC_FLOOR_EDIT_MAX_LINES {
+            return Err(PdmError::Validation(format!(
+                "a floor edit lists at most {NC_FLOOR_EDIT_MAX_LINES} changed lines"
+            )));
+        }
+        for line in lines {
+            if line.at < 1 {
+                return Err(PdmError::Validation("a changed line's line number starts at 1".into()));
+            }
+            if line.op != "-" && line.op != "+" {
+                return Err(PdmError::Validation("a changed line's op is - or +".into()));
+            }
+            if line.text.chars().count() > NC_FLOOR_EDIT_LINE_MAX_CHARS
+                || line.text.chars().any(|c| c.is_control() && c != '\t')
+            {
+                return Err(PdmError::Validation(format!(
+                    "a changed line holds at most {NC_FLOOR_EDIT_LINE_MAX_CHARS} characters and no control character except tab"
+                )));
+            }
+        }
+    }
+    if input.noticed_at < NC_FLOOR_EDIT_EARLIEST
+        || input.noticed_at > now.timestamp() + Duration::days(1).num_seconds()
+    {
+        return Err(PdmError::Validation("noticed_at is outside the expected range".into()));
+    }
+    clean_nc_release_note(&input.note)
+}
+
+const NC_FLOOR_EDIT_SELECT: &str = "SELECT f.id, f.nc_program_id, f.sha256_before, f.sha256_after,
+        f.size_after, f.lines, f.lines_added, f.lines_removed, f.note, f.noticed_at, f.recorded_by,
+        u.display_name AS recorded_by_name, f.received_at, f.workstation, f.os_user, f.file_name,
+        f.file_modified_at
+   FROM nc_program_floor_edits f
+   LEFT JOIN users u ON u.id = f.recorded_by AND u.org_id = f.org_id";
+
+/// One floor edit of the organization, or None.
+pub async fn get_nc_program_floor_edit(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<NcProgramFloorEdit>, PdmError> {
+    sqlx::query_as::<_, NcProgramFloorEdit>(&format!(
+        "{NC_FLOOR_EDIT_SELECT} WHERE f.org_id = $1 AND f.id = $2"
+    ))
+    .bind(org_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Record a floor edit of a pulled NC program. The bool is true when this id was recorded before,
+/// and then nothing changes. `sha256_before` must be a digest that the program had when a client
+/// pulled it. NotFound when the program is not in the organization.
+pub async fn record_nc_program_floor_edit(
+    pool: &PgPool,
+    org_id: Uuid,
+    program_id: Uuid,
+    by_user: Uuid,
+    input: &NcFloorEditIn,
+) -> Result<(NcProgramFloorEdit, bool), PdmError> {
+    let note = check_nc_floor_edit(input, Utc::now())?;
+    let (workstation, os_user, file_name) = check_nc_floor_edit_origin(input)?;
+    let noticed_at = DateTime::<Utc>::from_timestamp(input.noticed_at, 0)
+        .ok_or_else(|| PdmError::Validation("noticed_at isn't a time".into()))?;
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(program_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {program_id}")));
+    }
+    if let Some(existing) = get_nc_program_floor_edit(pool, org_id, input.id).await? {
+        return if existing.nc_program_id == program_id {
+            Ok((existing, true))
+        } else {
+            Err(floor_edit_id_taken())
+        };
+    }
+    let sha_before = input.sha256_before.to_ascii_lowercase();
+    let pulled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nc_program_pulls
+          WHERE org_id = $1 AND nc_program_id = $2 AND sha256 = $3)",
+    )
+    .bind(org_id)
+    .bind(program_id)
+    .bind(&sha_before)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if !pulled {
+        return Err(PdmError::Validation(
+            "sha256_before is not a digest that was pulled for this program".into(),
+        ));
+    }
+    let lines = match &input.lines {
+        Some(l) => Some(serde_json::to_value(l).map_err(|e| PdmError::Internal(e.to_string()))?),
+        None => None,
+    };
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO nc_program_floor_edits (id, org_id, nc_program_id, sha256_before, sha256_after,
+            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by,
+            workstation, os_user, file_name, file_modified_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(input.id)
+    .bind(org_id)
+    .bind(program_id)
+    .bind(&sha_before)
+    .bind(input.sha256_after.to_ascii_lowercase())
+    .bind(input.size_after)
+    .bind(lines)
+    .bind(input.lines_added)
+    .bind(input.lines_removed)
+    .bind(&note)
+    .bind(noticed_at)
+    .bind(by_user)
+    .bind(workstation)
+    .bind(os_user)
+    .bind(file_name)
+    .bind(input.file_modified_at)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    match (inserted, get_nc_program_floor_edit(pool, org_id, input.id).await?) {
+        (Some(_), Some(row)) => Ok((row, false)),
+        (None, Some(row)) if row.nc_program_id == program_id => Ok((row, true)),
+        // Another program of this organization holds the id, or another organization does. The
+        // other organization's row is never read here.
+        _ => Err(floor_edit_id_taken()),
+    }
+}
+
+/// The 409 for a floor-edit id that another program or organization holds.
+fn floor_edit_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this floor edit id is taken. Make a new one")
+}
+
+/// The floor-edit log of one NC program, newest `noticed_at` first. NotFound when the program is
+/// not in the organization.
+pub async fn list_nc_program_floor_edits(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramFloorEdit>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramFloorEdit>(&format!(
+        "{NC_FLOOR_EDIT_SELECT} WHERE f.org_id = $1 AND f.nc_program_id = $2
+         ORDER BY f.noticed_at DESC, f.received_at DESC"
+    ))
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+#[cfg(test)]
+mod nc_floor_edit_tests {
+    use super::*;
+
+    fn valid() -> NcFloorEditIn {
+        NcFloorEditIn {
+            id: Uuid::nil(),
+            sha256_before: "a".repeat(64),
+            sha256_after: "b".repeat(64),
+            size_after: 10,
+            lines: Some(vec![
+                NcFloorEditLine { at: 2, op: "-".into(), text: "G0 X1".into() },
+                NcFloorEditLine { at: 2, op: "+".into(), text: "G0 X2\tok".into() },
+            ]),
+            lines_added: Some(1),
+            lines_removed: Some(1),
+            note: "  fixed the lead-in\n".into(),
+            noticed_at: Utc::now().timestamp(),
+            workstation: None,
+            os_user: None,
+            file_name: None,
+            file_modified_at: None,
+        }
+    }
+
+    fn one_line(at: i64, op: &str, text: &str) -> Option<Vec<NcFloorEditLine>> {
+        Some(vec![NcFloorEditLine { at, op: op.into(), text: text.into() }])
+    }
+
+    fn refused(input: &NcFloorEditIn) -> bool {
+        matches!(check_nc_floor_edit(input, Utc::now()), Err(PdmError::Validation(_)))
+    }
+
+    #[test]
+    fn a_valid_floor_edit_passes_and_keeps_the_trimmed_note() {
+        assert_eq!(check_nc_floor_edit(&valid(), Utc::now()).ok().as_deref(), Some("fixed the lead-in"));
+    }
+
+    #[test]
+    fn a_digest_must_be_64_hex_characters() {
+        let mut short = valid();
+        short.sha256_before = "a".repeat(63);
+        assert!(refused(&short));
+        let mut not_hex = valid();
+        not_hex.sha256_after = "g".repeat(64);
+        assert!(refused(&not_hex));
+    }
+
+    #[test]
+    fn a_line_op_is_minus_or_plus() {
+        let mut input = valid();
+        input.lines = one_line(2, "~", "G0 X1");
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn a_line_number_starts_at_one() {
+        let mut input = valid();
+        input.lines = one_line(0, "-", "G0 X1");
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn a_line_holds_no_control_character_except_tab() {
+        let mut input = valid();
+        input.lines = one_line(2, "-", "G0\u{7}");
+        assert!(refused(&input));
+        let mut tab = valid();
+        tab.lines = one_line(2, "-", "G0\tX1");
+        assert!(!refused(&tab));
+    }
+
+    #[test]
+    fn a_floor_edit_lists_at_most_2000_lines() {
+        let mut input = valid();
+        input.lines = Some(
+            (0..NC_FLOOR_EDIT_MAX_LINES)
+                .map(|_| NcFloorEditLine { at: 1, op: "+".into(), text: String::new() })
+                .collect(),
+        );
+        assert!(!refused(&input));
+        input.lines = Some(
+            (0..=NC_FLOOR_EDIT_MAX_LINES)
+                .map(|_| NcFloorEditLine { at: 1, op: "+".into(), text: String::new() })
+                .collect(),
+        );
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn noticed_at_is_from_2020_and_at_most_a_day_ahead() {
+        let mut early = valid();
+        early.noticed_at = 1_577_836_799;
+        assert!(refused(&early));
+        let mut two_days = valid();
+        two_days.noticed_at = Utc::now().timestamp() + 2 * 86_400;
+        assert!(refused(&two_days));
+        let mut ahead = valid();
+        ahead.noticed_at = Utc::now().timestamp() + 3_600;
+        assert!(!refused(&ahead));
+    }
+
+    #[test]
+    fn a_note_holds_no_control_character_except_line_breaks() {
+        let mut input = valid();
+        input.note = "a\u{7}b".into();
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn counts_and_size_are_not_negative() {
+        let mut size = valid();
+        size.size_after = -1;
+        assert!(refused(&size));
+        let mut count = valid();
+        count.lines_removed = Some(-1);
+        assert!(refused(&count));
+    }
+}
+
+#[cfg(test)]
+mod nc_file_name_tests {
+    use super::*;
+
+    #[test]
+    fn file_name_is_trimmed_and_keeps_spaces_inside() {
+        assert_eq!(clean_nc_file_name("  bracket 01.nc ").ok().as_deref(), Some("bracket 01.nc"));
+    }
+
+    #[test]
+    fn file_name_holds_1_to_255_characters() {
+        assert!(matches!(clean_nc_file_name(""), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("   "), Err(PdmError::Validation(_))));
+        let max = "a".repeat(NC_FILE_NAME_MAX_CHARS);
+        assert!(clean_nc_file_name(&max).is_ok());
+        let too_long = "a".repeat(NC_FILE_NAME_MAX_CHARS + 1);
+        assert!(matches!(clean_nc_file_name(&too_long), Err(PdmError::Validation(_))));
+        // The limit counts characters, not bytes.
+        let wide = "é".repeat(NC_FILE_NAME_MAX_CHARS);
+        assert!(clean_nc_file_name(&wide).is_ok());
+    }
+
+    #[test]
+    fn file_name_refuses_separators_and_control_characters() {
+        assert!(matches!(clean_nc_file_name("a/b.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\\b.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\nb.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\tb.nc"), Err(PdmError::Validation(_))));
+    }
+}
+
+#[cfg(test)]
+mod nc_checks_tests {
+    use super::*;
+
+    fn check(name: &str, passed: bool, detail: Option<&str>) -> NcCheckIn {
+        NcCheckIn { name: name.into(), passed, detail: detail.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_check_name_holds_lower_case_letters_digits_and_underscore() {
+        assert!(check_nc_checks(&[check("bore_depth_2", true, None)]).is_ok());
+        assert!(matches!(check_nc_checks(&[check("", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("Bore", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore-depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore.depth", true, None)]), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_check_name_holds_at_most_64_characters() {
+        assert!(check_nc_checks(&[check(&"a".repeat(64), true, None)]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check(&"a".repeat(65), true, None)]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn check_names_are_unique_in_one_program() {
+        let twice = [check("tab_depth", true, None), check("tab_depth", false, None)];
+        assert!(matches!(check_nc_checks(&twice), Err(PdmError::Validation(_))));
+        let two = [check("tab_depth", true, None), check("tab_width", true, None)];
+        assert!(check_nc_checks(&two).is_ok());
+    }
+
+    #[test]
+    fn a_program_holds_at_most_50_checks() {
+        let fifty: Vec<NcCheckIn> = (0..50).map(|n| check(&format!("c{n}"), true, None)).collect();
+        assert!(check_nc_checks(&fifty).is_ok());
+        let mut more = fifty;
+        more.push(check("extra", true, None));
+        assert!(matches!(check_nc_checks(&more), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_detail_holds_at_most_2000_characters_and_no_control_character() {
+        assert!(check_nc_checks(&[check("a", false, Some(&"x".repeat(2000)))]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some(&"x".repeat(2001)))]),
+            Err(PdmError::Validation(_))
+        ));
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some("bad\u{7}"))]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn a_detail_keeps_line_breaks_and_loses_outer_spaces() {
+        let stored = check_nc_checks(&[check("a", false, Some("  line 1\nline 2 \n"))]).ok();
+        assert_eq!(stored.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some("line 1\nline 2"));
+        let none = check_nc_checks(&[check("a", true, None)]).ok();
+        assert_eq!(none.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_floor_edit_origin_is_checked_and_trimmed() {
+        let mut input = NcFloorEditIn {
+            id: Uuid::nil(),
+            sha256_before: "a".repeat(64),
+            sha256_after: "b".repeat(64),
+            size_after: 1,
+            lines: None,
+            lines_added: None,
+            lines_removed: None,
+            note: String::new(),
+            noticed_at: Utc::now().timestamp(),
+            workstation: Some(" PC-3 ".into()),
+            os_user: Some("shop".into()),
+            file_name: Some(" bracket.nc ".into()),
+            file_modified_at: None,
+        };
+        let origin = check_nc_floor_edit_origin(&input).ok();
+        assert_eq!(
+            origin.as_ref().map(|(ws, user, file)| (ws.as_str(), user.as_str(), file.as_str())),
+            Some(("PC-3", "shop", "bracket.nc"))
+        );
+        input.workstation = Some("PC\u{7}3".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = Some("x".repeat(201));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = None;
+        input.os_user = Some("a\nb".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.os_user = None;
+        input.file_name = Some("dir/bracket.nc".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = Some("x".repeat(256));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = None;
+        assert_eq!(check_nc_floor_edit_origin(&input).ok().map(|t| t.2).as_deref(), Some(""));
+    }
+}
+
+/// The longest release or withdrawal note, in characters.
+pub const NC_RELEASE_NOTE_MAX_CHARS: usize = 2000;
+
+/// One event in the release log of an NC program: a release or a withdrawal.
+/// `by_name` is the user's display name, or NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramRelease {
+    pub id: i64,
+    pub nc_program_id: Uuid,
+    pub action: String,
+    pub note: String,
+    pub by_user: Option<Uuid>,
+    pub by_name: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Trim a release or withdrawal note and check it. The note holds at most
+/// `NC_RELEASE_NOTE_MAX_CHARS` characters and no control characters except line breaks.
+pub fn clean_nc_release_note(note: &str) -> Result<String, PdmError> {
+    let trimmed = note.trim();
+    if trimmed.chars().count() > NC_RELEASE_NOTE_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the note may hold at most {NC_RELEASE_NOTE_MAX_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+        return Err(PdmError::Validation(
+            "the note may not hold control characters except line breaks".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Lock one NC program of the organization for the rest of the transaction.
+async fn lock_nc_program(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Uuid,
     id: Uuid,
 ) -> Result<NcProgram, PdmError> {
     sqlx::query_as::<_, NcProgram>(
-        "UPDATE nc_programs SET released = TRUE, released_at = now() WHERE org_id = $1 AND id = $2 RETURNING *",
+        "SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(org_id)
     .bind(id)
-    .fetch_one(pool)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("NC program {id}")))
+}
+
+/// Release an NC program. An outdated program, one with warnings or one with a failed check needs
+/// `acknowledge`. The release and its log row are one transaction.
+pub async fn release_nc_program(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    by_user: Uuid,
+    note: &str,
+    acknowledge: bool,
+) -> Result<NcProgram, PdmError> {
+    let note = clean_nc_release_note(note)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let current = lock_nc_program(&mut tx, org_id, id).await?;
+    if current.released {
+        return Err(PdmError::conflict_because(
+            "already_released",
+            "this program is released already",
+        ));
+    }
+    let failed = current.failed_checks.max(0);
+    if (current.outdated || !current.warnings.is_empty() || failed > 0) && !acknowledge {
+        let mut causes = Vec::new();
+        if current.outdated {
+            causes.push("the source or an input has a newer version".to_string());
+        }
+        let warnings = current.warnings.len();
+        if warnings > 0 {
+            let noun = if warnings == 1 { "warning" } else { "warnings" };
+            causes.push(format!("the program has {warnings} {noun}"));
+        }
+        if failed > 0 {
+            let noun = if failed == 1 { "check" } else { "checks" };
+            causes.push(format!("the program has {failed} failed {noun}"));
+        }
+        return Err(PdmError::conflict_because(
+            "needs_acknowledge",
+            format!("{}. Send acknowledge to release it anyway", causes.join(", and ")),
+        ));
+    }
+    let program = sqlx::query_as::<_, NcProgram>(
+        "UPDATE nc_programs SET released = TRUE, released_at = now()
+         WHERE org_id = $1 AND id = $2 RETURNING *",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO nc_program_releases (org_id, nc_program_id, action, note, by_user)
+         VALUES ($1, $2, 'released', $3, $4)",
+    )
+    .bind(org_id)
+    .bind(id)
+    .bind(&note)
+    .bind(by_user)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(program)
+}
+
+/// Withdraw a released NC program. `released_at` keeps the time of the last release.
+pub async fn withdraw_nc_program(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    by_user: Uuid,
+    note: &str,
+) -> Result<NcProgram, PdmError> {
+    let note = clean_nc_release_note(note)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let current = lock_nc_program(&mut tx, org_id, id).await?;
+    if !current.released {
+        return Err(PdmError::conflict_because("not_released", "this program is not released"));
+    }
+    let program = sqlx::query_as::<_, NcProgram>(
+        "UPDATE nc_programs SET released = FALSE WHERE org_id = $1 AND id = $2 RETURNING *",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO nc_program_releases (org_id, nc_program_id, action, note, by_user)
+         VALUES ($1, $2, 'withdrawn', $3, $4)",
+    )
+    .bind(org_id)
+    .bind(id)
+    .bind(&note)
+    .bind(by_user)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(program)
+}
+
+/// The release log of one NC program, oldest first. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_releases(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramRelease>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramRelease>(
+        "SELECT r.id, r.nc_program_id, r.action, r.note, r.by_user, u.display_name AS by_name, r.at
+         FROM nc_program_releases r
+         LEFT JOIN users u ON u.id = r.by_user AND u.org_id = r.org_id
+         WHERE r.org_id = $1 AND r.nc_program_id = $2
+         ORDER BY r.id",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
 
 /// Mark this item's NC programs that are **not** based on `new_version_id` as potentially
-/// outdated — the source design just changed. Best-effort (returns the number flagged).
+/// outdated — the source design just changed. The programs that pin an older version of this
+/// item as an input are marked too. Best-effort (returns the number flagged).
 pub async fn flag_outdated_nc_programs(
     pool: &PgPool,
     org_id: Uuid,
     item_id: Uuid,
     new_version_id: Uuid,
 ) -> Result<u64, PdmError> {
+    // A program is outdated when its source or one of its inputs pins an older version.
     let res = sqlx::query(
-        "UPDATE nc_programs SET outdated = TRUE WHERE org_id = $1 AND item_id = $2
-         AND (file_version_id IS NULL OR file_version_id <> $3)",
+        "UPDATE nc_programs p SET outdated = TRUE WHERE p.org_id = $1 AND (
+           (p.item_id = $2 AND (p.file_version_id IS NULL OR p.file_version_id <> $3))
+           OR p.id IN (SELECT i.nc_program_id FROM nc_program_inputs i
+                        WHERE i.item_id = $2 AND i.file_version_id <> $3))",
     )
     .bind(org_id)
     .bind(item_id)
@@ -6342,6 +9402,7 @@ pub struct LaserNestPartInput {
     pub quantity: i32,
     pub layer_cut: String,
     pub layers_mark: Vec<String>,
+    pub layer_roles: Option<Vec<pdm_core::NestLayerRole>>,
     pub unit: String,
     pub mirror: bool,
     pub allow_mirror: bool,
@@ -6439,10 +9500,11 @@ pub async fn create_laser_nest_run(
             r#"INSERT INTO laser_nest_parts (
                  nest_id, org_id, item_id, file_version_id, artifact_id,
                  dxf_sha, dxf_size, part_number, revision_label, quantity,
-                 layer_cut, layers_mark, unit, mirror, allow_mirror, part_grain, ordinal,
+                 layer_cut, layers_mark, layer_roles, unit, mirror, allow_mirror,
+                 part_grain, ordinal,
                  step_angle, priority, label, use_bounding_box, common_edge, min_qty, filler_qty)
               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                      $18,$19,$20,$21,$22,$23,$24)"#,
+                      $18,$19,$20,$21,$22,$23,$24,$25)"#,
         )
         .bind(nest.id)
         .bind(org_id)
@@ -6456,6 +9518,7 @@ pub async fn create_laser_nest_run(
         .bind(p.quantity)
         .bind(&p.layer_cut)
         .bind(serde_json::json!(p.layers_mark))
+        .bind(p.layer_roles.as_ref().map(|r| serde_json::json!(r)))
         .bind(&p.unit)
         .bind(p.mirror)
         .bind(p.allow_mirror)
@@ -7117,6 +10180,19 @@ mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
+    #[test]
+    fn pagination_offset_fits_for_the_largest_page() {
+        for limit_in in [None, Some(1), Some(50), Some(200), Some(u32::MAX)] {
+            let (page, limit) = pagination(Some(u32::MAX), limit_in);
+            assert!(page >= 1 && (1..=200).contains(&limit));
+            // The offset the list queries compute must not overflow.
+            assert!(page.checked_sub(1).and_then(|p| p.checked_mul(limit)).is_some(), "limit {limit}");
+        }
+        assert_eq!(pagination(Some(u32::MAX), None), (u32::MAX / 50, 50));
+        assert_eq!(pagination(Some(0), None), (1, 50));
+        assert_eq!(pagination(None, Some(200)), (1, 200));
+    }
+
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
     async fn preview_jobs_read_every_job_column() -> Result<(), Box<dyn std::error::Error>> {
@@ -7309,21 +10385,21 @@ mod tests {
         let first = create_user(&pool, org.id, "first@test.dev", "First", "admin", None).await?;
 
         for (role, active) in [("admin", false), ("viewer", true)] {
-            let result = update_user(&pool, org.id, first.id, "First", role, active).await;
+            let result = update_user(&pool, org.id, first.id, "First", role, active, false).await;
             assert!(matches!(result, Err(PdmError::Conflict(_))));
         }
         // Profile edits remain possible for the sole administrator.
-        let edited = update_user(&pool, org.id, first.id, "Renamed", "admin", true).await?;
+        let edited = update_user(&pool, org.id, first.id, "Renamed", "admin", true, false).await?;
         assert_eq!(edited.display_name, "Renamed");
         assert!(matches!(
-            update_user(&pool, org.id, Uuid::new_v4(), "", "viewer", false).await,
+            update_user(&pool, org.id, Uuid::new_v4(), "", "viewer", false, false).await,
             Err(PdmError::NotFound(_))
         ));
 
         let second = create_user(&pool, org.id, "second@test.dev", "Second", "admin", None).await?;
         let (a, b) = tokio::join!(
-            update_user(&pool, org.id, first.id, "First", "admin", false),
-            update_user(&pool, org.id, second.id, "Second", "viewer", true),
+            update_user(&pool, org.id, first.id, "First", "admin", false, false),
+            update_user(&pool, org.id, second.id, "Second", "viewer", true, false),
         );
         assert!(
             (a.is_ok() && matches!(&b, Err(PdmError::Conflict(_))))
@@ -7337,13 +10413,13 @@ mod tests {
                 .count(),
             1
         );
-        let restored = update_user(&pool, org.id, first.id, "First", "admin", true).await?;
+        let restored = update_user(&pool, org.id, first.id, "First", "admin", true, false).await?;
         assert!(restored.active);
-        update_user(&pool, org.id, second.id, "Second", "viewer", true).await?;
+        update_user(&pool, org.id, second.id, "Second", "viewer", true, false).await?;
 
         let other = create_org(&pool, &format!("other-test-{}", Uuid::new_v4())).await?;
         assert!(matches!(
-            update_user(&pool, other.id, first.id, "", "viewer", false).await,
+            update_user(&pool, other.id, first.id, "", "viewer", false, false).await,
             Err(PdmError::NotFound(_))
         ));
         sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
@@ -7535,7 +10611,7 @@ mod tests {
         let editor = create_user(&pool, a.id, "e@test.invalid", "E", "editor", None).await?;
         let viewer = create_user(&pool, a.id, "v@test.invalid", "V", "viewer", None).await?;
         let gone = create_user(&pool, a.id, "g@test.invalid", "G", "editor", None).await?;
-        update_user(&pool, a.id, gone.id, "G", "editor", false).await?;
+        update_user(&pool, a.id, gone.id, "G", "editor", false, false).await?;
         let user_b = create_user(&pool, b.id, "b@test.invalid", "B", "editor", None).await?;
         let project = create_project(&pool, a.id, "A", "").await?;
         let item = create_item(&pool, a.id, project.id, None, "A-1", "", "BE", None).await?;
@@ -7971,12 +11047,12 @@ mod tests {
 
         // Only an active admin can be granted; granting twice changes nothing.
         assert!(matches!(
-            set_host_admin(&pool, editor.id, true).await,
+            set_host_admin(&pool, editor.id, true, false).await,
             Err(PdmError::Conflict(_))
         ));
-        let (u, changed) = set_host_admin(&pool, admin_a.id, true).await?;
+        let (u, changed) = set_host_admin(&pool, admin_a.id, true, false).await?;
         assert!(u.is_host_admin && changed);
-        assert!(!set_host_admin(&pool, admin_a.id, true).await?.1);
+        assert!(!set_host_admin(&pool, admin_a.id, true, false).await?.1);
         // With a host admin on the server, a new admin is not bootstrapped.
         assert!(!bootstrap_host_admin(&pool, admin_b.id).await?);
 
@@ -7984,21 +11060,21 @@ mod tests {
         // the last-administrator rule is not what refuses it).
         create_user(&pool, a.id, "a2@test.dev", "A2", "admin", None).await?;
         for (role, active) in [("admin", false), ("editor", true)] {
-            let refused = update_user(&pool, a.id, admin_a.id, "A", role, active).await;
+            let refused = update_user(&pool, a.id, admin_a.id, "A", role, active, false).await;
             assert!(matches!(&refused, Err(PdmError::Conflict(m)) if m.contains("host admin")));
         }
         if before.is_empty() {
             assert!(matches!(
-                set_host_admin(&pool, admin_a.id, false).await,
+                set_host_admin(&pool, admin_a.id, false, false).await,
                 Err(PdmError::Conflict(_))
             ));
         }
         // Across organizations: grant B, then A can go; B is then the last one.
-        set_host_admin(&pool, admin_b.id, true).await?;
-        let (u, changed) = set_host_admin(&pool, admin_a.id, false).await?;
+        set_host_admin(&pool, admin_b.id, true, false).await?;
+        let (u, changed) = set_host_admin(&pool, admin_a.id, false, false).await?;
         assert!(!u.is_host_admin && changed);
         // Once revoked, the usual rules apply.
-        update_user(&pool, a.id, admin_a.id, "A", "editor", true).await?;
+        update_user(&pool, a.id, admin_a.id, "A", "editor", true, false).await?;
         let listed: Vec<Uuid> = list_host_admins(&pool)
             .await?
             .into_iter()
@@ -8186,4 +11262,1527 @@ mod worker_limit_parse {
         assert!(parse_worker_cpu_cores(-1).is_err());
         assert!(parse_worker_cpu_cores(257).is_err());
     }
+}
+
+// ── Sign-in throttle (migration 37) ─────────────────────────────────────
+
+/// A sign-in throttle row: failures so far, and the wait or hold they caused.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SignInFailures {
+    pub key: String,
+    pub failures: i32,
+    pub first_at: DateTime<Utc>,
+    pub last_at: DateTime<Utc>,
+    pub locked_until: Option<DateTime<Utc>>,
+    pub held: bool,
+}
+
+pub async fn sign_in_failures(pool: &PgPool, key: &str) -> Result<Option<SignInFailures>, PdmError> {
+    sqlx::query_as::<_, SignInFailures>(
+        "SELECT key, failures, first_at, last_at, locked_until, held FROM sign_in_failures WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Count one more failed attempt on `key` in one statement, so attempts made at the same time are
+/// all counted. The count starts again at 1 when the last failure is older than
+/// `restart_if_last_before`, or when the first failure is older than `restart_if_first_before`.
+/// Returns the count and when it started.
+pub async fn bump_sign_in_failures(
+    pool: &PgPool,
+    key: &str,
+    restart_if_last_before: Option<DateTime<Utc>>,
+    restart_if_first_before: Option<DateTime<Utc>>,
+) -> Result<(i32, DateTime<Utc>), PdmError> {
+    // Rows a day old that hold nothing back are no longer needed.
+    sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE last_at < now() - interval '1 day' AND NOT held
+            AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query_as::<_, (i32, DateTime<Utc>)>(
+        "INSERT INTO sign_in_failures AS f (key, failures, first_at, last_at)
+         VALUES ($1, 1, now(), now())
+         ON CONFLICT (key) DO UPDATE SET
+             failures = CASE WHEN f.last_at < $2 OR f.first_at < $3 THEN 1
+                             ELSE LEAST(f.failures, 1000000) + 1 END,
+             first_at = CASE WHEN f.last_at < $2 OR f.first_at < $3 THEN now() ELSE f.first_at END,
+             last_at = now()
+         RETURNING failures, first_at",
+    )
+    .bind(key)
+    .bind(restart_if_last_before)
+    .bind(restart_if_first_before)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Make the next attempts on `key` wait until `locked_until`. A longer wait already set is kept.
+/// `held` stops sign-in until an administrator clears it or the password is set again.
+pub async fn set_sign_in_lock(
+    pool: &PgPool,
+    key: &str,
+    locked_until: Option<DateTime<Utc>>,
+    held: bool,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE sign_in_failures
+            SET locked_until = CASE WHEN $2::timestamptz IS NOT NULL
+                                     AND (locked_until IS NULL OR locked_until < $2) THEN $2
+                                    ELSE locked_until END,
+                held = held OR $3
+          WHERE key = $1",
+    )
+    .bind(key)
+    .bind(locked_until)
+    .bind(held)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Forget a key's failures. True when there was something to forget.
+pub async fn clear_sign_in_failures(pool: &PgPool, key: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query("DELETE FROM sign_in_failures WHERE key = $1")
+        .bind(key)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The longest password the server takes, in characters. Longer ones are refused, and a sign-in
+/// with one is a wrong password, before any hashing.
+pub const MAX_PASSWORD_CHARS: usize = 1024;
+
+/// The throttle key for an account sign-in. The key uses only what the request states, so the
+/// key never shows whether a row matched. No organization: `account:<email>`. With one:
+/// `account:<organization id>:<email>`.
+pub fn sign_in_key(email: &str, org_id: Option<Uuid>) -> String {
+    match org_id {
+        None => format!("account:{}", email.trim().to_lowercase()),
+        Some(org) => format!("account:{org}:{}", email.trim().to_lowercase()),
+    }
+}
+
+/// The throttle key for a sign-in that names an organization that does not exist:
+/// `account:name:<organization name>:<email>`.
+pub fn sign_in_key_org_name(email: &str, org_name: &str) -> String {
+    format!("account:name:{org_name}:{}", email.trim().to_lowercase())
+}
+
+/// Forget a user's failed sign-ins: always the key for the user's own organization, and the key
+/// with no organization only when no user in another organization has the same email (that key
+/// is shared by every organization's user with the email). True when any row went.
+pub async fn clear_sign_in_failures_for_user(pool: &PgPool, org_id: Uuid, email: &str) -> Result<bool, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    clear_sign_in_failures_in(&mut conn, org_id, email).await
+}
+
+/// [`clear_sign_in_failures_for_user`] on one connection, so a caller can clear inside its own
+/// transaction.
+async fn clear_sign_in_failures_in(conn: &mut sqlx::PgConnection, org_id: Uuid, email: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE key = $2
+             OR (key = $1 AND NOT EXISTS (
+                   SELECT 1 FROM users
+                    WHERE lower(trim(email)) = lower(trim($3)) AND org_id <> $4))",
+    )
+    .bind(sign_in_key(email, None))
+    .bind(sign_in_key(email, Some(org_id)))
+    .bind(email)
+    .bind(org_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The result of taking an account's sign-in slot before the password is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInSlot {
+    /// This attempt may be checked. `failures`, `locked_until` and `held` are what the row holds
+    /// now, which is what this attempt sets if it fails.
+    Granted { failures: i32, locked_until: Option<DateTime<Utc>>, held: bool },
+    /// The account waits until `until`. Nothing changed.
+    Waiting { until: DateTime<Utc> },
+    /// The account is held. Nothing changed.
+    Held,
+}
+
+/// Take the account's sign-in slot before the password is checked. The row is locked for the
+/// length of one transaction, so attempts sent at the same time take turns. The count starts
+/// again at 1 when the last failure is older than `restart_if_last_before`. `plan` gets the new
+/// count and returns the wait it sets and whether it holds the account.
+pub async fn take_sign_in_slot(
+    pool: &PgPool,
+    key: &str,
+    restart_if_last_before: DateTime<Utc>,
+    plan: impl Fn(i32) -> (Option<DateTime<Utc>>, bool),
+) -> Result<SignInSlot, PdmError> {
+    // Rows a day old that hold nothing back are no longer needed.
+    sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE last_at < now() - interval '1 day' AND NOT held
+            AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // One upsert creates the row if needed and locks it for this transaction. A separate select
+    // could miss a row that another request's stale-row delete removed in between.
+    let (failures, last_at, locked_until, held) = sqlx::query_as::<
+        _,
+        (i32, DateTime<Utc>, Option<DateTime<Utc>>, bool),
+    >(
+        "INSERT INTO sign_in_failures (key, failures, first_at, last_at)
+         VALUES ($1, 0, now(), now())
+         ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
+         RETURNING failures, last_at, locked_until, held",
+    )
+    .bind(key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let now = Utc::now();
+    if held {
+        return Ok(SignInSlot::Held);
+    }
+    if let Some(until) = locked_until.filter(|u| *u > now) {
+        return Ok(SignInSlot::Waiting { until });
+    }
+    let restart = last_at < restart_if_last_before;
+    let count = if restart { 1 } else { failures.min(1_000_000) + 1 };
+    let (until, plan_held) = plan(count);
+    let held_after = held || plan_held;
+    sqlx::query(
+        "UPDATE sign_in_failures
+            SET failures = $2,
+                first_at = CASE WHEN $3 THEN now() ELSE first_at END,
+                last_at = now(),
+                locked_until = CASE WHEN $4::timestamptz IS NOT NULL
+                                     AND (locked_until IS NULL OR locked_until < $4) THEN $4
+                                    ELSE locked_until END,
+                held = $5
+          WHERE key = $1",
+    )
+    .bind(key)
+    .bind(count)
+    .bind(restart)
+    .bind(until)
+    .bind(held_after)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(SignInSlot::Granted { failures: count, locked_until: until, held: held_after })
+}
+
+// ── Company sign-in (OpenID Connect) ─────────────────────────────────────
+//
+// Hashes are computed by the caller (SHA-256 hex). Every expiry uses the database clock (now()),
+// so the app clock never mixes in.
+
+/// The values a sign-in flow needs when the provider redirects back. The nonce and the PKCE
+/// verifier are secrets of the flow: the Debug output hides them.
+#[derive(Clone, sqlx::FromRow)]
+pub struct OidcFlowTaken {
+    pub id: Uuid,
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub browser_hash: String,
+    pub return_path: String,
+}
+
+impl std::fmt::Debug for OidcFlowTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcFlowTaken")
+            .field("id", &self.id)
+            .field("nonce", &"<hidden>")
+            .field("pkce_verifier", &"<hidden>")
+            .field("browser_hash", &self.browser_hash)
+            .field("return_path", &self.return_path)
+            .finish()
+    }
+}
+
+/// The values for a new sign-in flow. The caller hashes the state and the browser secret.
+pub struct NewOidcFlow<'a> {
+    pub state_hash: &'a str,
+    pub nonce: &'a str,
+    pub pkce_verifier: &'a str,
+    pub browser_hash: &'a str,
+    pub return_path: &'a str,
+    pub client_addr: &'a str,
+}
+
+/// The number of sign-in flows that have not expired: all of them, and those from one address.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct OidcFlowCounts {
+    pub total: i64,
+    pub from_addr: i64,
+}
+
+/// What the hand-off collect needs from a flow.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OidcHandoff {
+    pub browser_hash: String,
+    pub user_id: Option<Uuid>,
+    pub return_path: String,
+}
+
+/// A link between a PDM user and one account at a provider (issuer and subject).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserIdentity {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub issuer: String,
+    pub subject: String,
+    pub email_at_link: String,
+    pub created_at: DateTime<Utc>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub confirmed_by: Option<Uuid>,
+}
+
+/// The facts of a user that the link rules need. `email` is the email in PDM.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SsoUserFacts {
+    pub id: Uuid,
+    pub email: String,
+    /// 'staff' | 'outside'
+    pub kind: String,
+    /// 'viewer' | 'operator' | 'editor' | 'admin'
+    pub role: String,
+    pub is_host_admin: bool,
+    pub active: bool,
+    /// 'password' | 'sso'
+    pub sign_in: String,
+}
+
+/// Stores a new sign-in flow. It expires 10 minutes from now (database clock).
+pub async fn insert_oidc_flow(pool: &PgPool, flow: &NewOidcFlow<'_>) -> Result<Uuid, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO oidc_flows
+             (state_hash, nonce, pkce_verifier, browser_hash, return_path, client_addr, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '10 minutes')
+         RETURNING id",
+    )
+    .bind(flow.state_hash)
+    .bind(flow.nonce)
+    .bind(flow.pkce_verifier)
+    .bind(flow.browser_hash)
+    .bind(flow.return_path)
+    .bind(flow.client_addr)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Counts the sign-in flows in progress (not expired and not yet used at the callback), in total
+/// and from one client address. Finished sign-ins do not count.
+pub async fn count_unexpired_oidc_flows(
+    pool: &PgPool,
+    client_addr: &str,
+) -> Result<OidcFlowCounts, PdmError> {
+    sqlx::query_as::<_, OidcFlowCounts>(
+        "SELECT count(*) AS total,
+                count(*) FILTER (WHERE client_addr = $1) AS from_addr
+           FROM oidc_flows
+          WHERE expires_at > now() AND used_at IS NULL",
+    )
+    .bind(client_addr)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Deletes the sign-in flows created more than 1 hour ago. Returns how many were deleted.
+pub async fn delete_old_oidc_flows(pool: &PgPool) -> Result<u64, PdmError> {
+    sqlx::query("DELETE FROM oidc_flows WHERE created_at < now() - interval '1 hour'")
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// Takes the flow with this state hash, if it is unused and unexpired, and marks it used in the
+/// same statement. A second call with the same hash finds nothing.
+pub async fn take_oidc_flow_by_state(
+    pool: &PgPool,
+    state_hash: &str,
+) -> Result<Option<OidcFlowTaken>, PdmError> {
+    sqlx::query_as::<_, OidcFlowTaken>(
+        "UPDATE oidc_flows SET used_at = now()
+          WHERE state_hash = $1 AND used_at IS NULL AND expires_at > now()
+         RETURNING id, nonce, pkce_verifier, browser_hash, return_path",
+    )
+    .bind(state_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Sets the hand-off of a flow: its hash, a 60 second expiry (database clock), and the user.
+/// Returns false when no flow has this id.
+pub async fn set_oidc_flow_handoff(
+    pool: &PgPool,
+    flow_id: Uuid,
+    handoff_hash: &str,
+    user_id: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE oidc_flows
+            SET handoff_hash = $2,
+                handoff_expires_at = now() + interval '60 seconds',
+                user_id = $3
+          WHERE id = $1",
+    )
+    .bind(flow_id)
+    .bind(handoff_hash)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Takes the flow with this hand-off hash, if it is not collected and not expired, and marks it
+/// collected in the same statement. The caller checks the browser secret against `browser_hash`.
+/// The take happens before that check, so a wrong browser secret still uses the hand-off.
+pub async fn take_oidc_flow_by_handoff(
+    pool: &PgPool,
+    handoff_hash: &str,
+) -> Result<Option<OidcHandoff>, PdmError> {
+    sqlx::query_as::<_, OidcHandoff>(
+        "UPDATE oidc_flows SET collected_at = now()
+          WHERE handoff_hash = $1 AND collected_at IS NULL AND handoff_expires_at > now()
+         RETURNING browser_hash, user_id, return_path",
+    )
+    .bind(handoff_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The identity for one provider account, if any.
+pub async fn get_user_identity(
+    pool: &PgPool,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by
+           FROM user_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// All identities of one user (at most one per issuer).
+pub async fn list_user_identities(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by
+           FROM user_identities WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Stores an identity. `confirmed` true sets `confirmed_at` now and leaves `confirmed_by` empty.
+/// Returns None when nothing was stored: the subject already has a user, or the user already has
+/// an identity for this issuer (`ON CONFLICT DO NOTHING`).
+pub async fn insert_user_identity(
+    pool: &PgPool,
+    user_id: Uuid,
+    issuer: &str,
+    subject: &str,
+    email_at_link: &str,
+    confirmed: bool,
+) -> Result<Option<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "INSERT INTO user_identities
+             (user_id, issuer, subject, email_at_link, confirmed_at)
+         VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() ELSE NULL END)
+         ON CONFLICT DO NOTHING
+         RETURNING id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by",
+    )
+    .bind(user_id)
+    .bind(issuer)
+    .bind(subject)
+    .bind(email_at_link)
+    .bind(confirmed)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Confirms a pending identity. Returns false when the identity is missing, already confirmed, or
+/// `confirmed_by` is the identity's own user (the user may not confirm their own link).
+pub async fn confirm_user_identity(
+    pool: &PgPool,
+    identity_id: Uuid,
+    confirmed_by: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE user_identities SET confirmed_at = now(), confirmed_by = $2
+          WHERE id = $1 AND confirmed_at IS NULL AND user_id <> $2",
+    )
+    .bind(identity_id)
+    .bind(confirmed_by)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Removes every identity of one user. Returns how many were removed.
+pub async fn delete_user_identities(pool: &PgPool, user_id: Uuid) -> Result<u64, PdmError> {
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// The users of the organization with this name whose email equals `email` (case-insensitive).
+/// Staff and outside users both appear, in creation order. A caller that needs one user must
+/// choose by `kind` itself.
+pub async fn find_users_by_email_in_org(
+    pool: &PgPool,
+    org_name: &str,
+    email: &str,
+) -> Result<Vec<SsoUserFacts>, PdmError> {
+    sqlx::query_as::<_, SsoUserFacts>(
+        "SELECT u.id, u.email, u.kind, u.role, u.is_host_admin, u.active, u.sign_in
+           FROM users u
+           JOIN organizations o ON o.id = u.org_id
+          WHERE o.name = $1 AND lower(u.email) = lower($2)
+          ORDER BY u.created_at, u.id",
+    )
+    .bind(org_name)
+    .bind(email)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The facts of one user, by id.
+pub async fn get_user_sso_facts(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<SsoUserFacts>, PdmError> {
+    sqlx::query_as::<_, SsoUserFacts>(
+        "SELECT id, email, kind, role, is_host_admin, active, sign_in FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// How a user signs in: 'password' or 'sso'. None when the user does not exist.
+pub async fn get_user_sign_in(pool: &PgPool, user_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>("SELECT sign_in FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Sets how a user signs in. The caller checks the value and the rules first. Returns false when
+/// the user does not exist.
+pub async fn set_user_sign_in(
+    pool: &PgPool,
+    user_id: Uuid,
+    sign_in: &str,
+) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let done = sqlx::query("UPDATE users SET sign_in = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(sign_in)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    // Leaver sync (SCIM) links only company sign-in staff. A move to another method drops the link,
+    // in the same transaction (see `scim`).
+    if sign_in != "sso" {
+        crate::scim::clear_links_to_user(&mut tx, user_id).await?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The id of the organization with this name, if any.
+pub async fn find_org_id_by_name(pool: &PgPool, name: &str) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Each user's sign-in method in one organization, for the admin user list (one batched query).
+pub async fn sign_in_methods(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uuid, String)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, String)>("SELECT id, sign_in FROM users WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Every identity of the organization's users, oldest first (one batched query for the admin
+/// user list).
+pub async fn list_org_identities(pool: &PgPool, org_id: Uuid) -> Result<Vec<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT i.id, i.user_id, i.issuer, i.subject, i.email_at_link, i.created_at,
+                i.confirmed_at, i.confirmed_by
+           FROM user_identities i
+           JOIN users u ON u.id = i.user_id
+          WHERE u.org_id = $1
+          ORDER BY i.created_at, i.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── Mail through a connected mailbox ─────────────────────────────────────
+//
+// The caller seals every token before it reaches this module (secrets.rs), so the database holds
+// only sealed values. Every expiry uses the database clock (now()).
+
+/// One mailbox connection of an org. The sealed fields hold no plain token. The Debug output
+/// hides them anyway.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthConnection {
+    pub org_id: Uuid,
+    /// 'google' | 'oidc'
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub account_email: String,
+    pub refresh_token_sealed: String,
+    pub access_token_sealed: Option<String>,
+    pub access_expires_at: Option<DateTime<Utc>>,
+    /// 'ok' | 'reconnect'
+    pub status: String,
+    /// The JMAP session address of a JMAP `oidc` connection. It is empty for Google.
+    pub jmap_session_url: String,
+    /// A fixed reason word, never provider text.
+    pub last_error: Option<String>,
+    pub connected_by: Option<Uuid>,
+    pub connected_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for MailOAuthConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthConnection")
+            .field("org_id", &self.org_id)
+            .field("kind", &self.kind)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("account_email", &self.account_email)
+            .field("refresh_token_sealed", &"<hidden>")
+            .field("access_token_sealed", &self.access_token_sealed.as_ref().map(|_| "<hidden>"))
+            .field("access_expires_at", &self.access_expires_at)
+            .field("status", &self.status)
+            .field("last_error", &self.last_error)
+            .field("connected_by", &self.connected_by)
+            .field("connected_at", &self.connected_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// The values for a new or replaced connection. The caller seals the tokens.
+pub struct NewMailOAuthConnection<'a> {
+    pub org_id: Uuid,
+    pub kind: &'a str,
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub account_email: &'a str,
+    pub refresh_token_sealed: &'a str,
+    pub access_token_sealed: Option<&'a str>,
+    pub access_expires_at: Option<DateTime<Utc>>,
+    pub jmap_session_url: &'a str,
+    pub connected_by: Option<Uuid>,
+}
+
+/// The connection of an org, if any.
+pub async fn get_mail_oauth_connection(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Option<MailOAuthConnection>, PdmError> {
+    sqlx::query_as::<_, MailOAuthConnection>(
+        "SELECT org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+                access_token_sealed, access_expires_at, status, last_error, connected_by,
+                connected_at, updated_at, jmap_session_url
+           FROM mail_oauth_connections WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Stores the connection of an org, replacing any earlier one. The status becomes 'ok' and the
+/// last error clears.
+pub async fn upsert_mail_oauth_connection<'e, E>(exec: E, c: &NewMailOAuthConnection<'_>) -> Result<(), PdmError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query(
+        "INSERT INTO mail_oauth_connections
+             (org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+              access_token_sealed, access_expires_at, status, last_error, connected_by, jmap_session_url)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ok', NULL, $9, $10)
+         ON CONFLICT (org_id) DO UPDATE SET
+             kind = EXCLUDED.kind,
+             issuer = EXCLUDED.issuer,
+             client_id = EXCLUDED.client_id,
+             account_email = EXCLUDED.account_email,
+             refresh_token_sealed = EXCLUDED.refresh_token_sealed,
+             access_token_sealed = EXCLUDED.access_token_sealed,
+             access_expires_at = EXCLUDED.access_expires_at,
+             status = 'ok',
+             last_error = NULL,
+             connected_by = EXCLUDED.connected_by,
+             jmap_session_url = EXCLUDED.jmap_session_url,
+             connected_at = now(),
+             updated_at = now()",
+    )
+    .bind(c.org_id)
+    .bind(c.kind)
+    .bind(c.issuer)
+    .bind(c.client_id)
+    .bind(c.account_email)
+    .bind(c.refresh_token_sealed)
+    .bind(c.access_token_sealed)
+    .bind(c.access_expires_at)
+    .bind(c.connected_by)
+    .bind(c.jmap_session_url)
+    .execute(exec)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Removes the connection of an org. Returns false when the org had none.
+pub async fn delete_mail_oauth_connection(pool: &PgPool, org_id: Uuid) -> Result<bool, PdmError> {
+    let done = sqlx::query("DELETE FROM mail_oauth_connections WHERE org_id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Sets the status of the connection and its fixed last error word. It runs on a pool or inside
+/// a transaction, so the refresh can commit the status before it returns an error. Returns false
+/// when the org has no connection.
+pub async fn set_mail_oauth_status<'e, E>(
+    exec: E,
+    org_id: Uuid,
+    status: &str,
+    last_error: Option<&str>,
+) -> Result<bool, PdmError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let done = sqlx::query(
+        "UPDATE mail_oauth_connections
+            SET status = $2, last_error = $3, updated_at = now()
+          WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .bind(status)
+    .bind(last_error)
+    .execute(exec)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Locks the connection row of an org (SELECT ... FOR UPDATE) inside the caller's transaction.
+/// Two refreshes of one org wait here, so only one of them refreshes. The lock lasts until the
+/// transaction ends.
+pub async fn lock_mail_oauth_connection(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+) -> Result<Option<MailOAuthConnection>, PdmError> {
+    sqlx::query_as::<_, MailOAuthConnection>(
+        "SELECT org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+                access_token_sealed, access_expires_at, status, last_error, connected_by,
+                connected_at, updated_at, jmap_session_url
+           FROM mail_oauth_connections WHERE org_id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Saves a renewed access token inside the refresh transaction. A rotated refresh token is saved
+/// too when `refresh_token_sealed` is given.
+pub async fn save_mail_oauth_tokens(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    access_token_sealed: &str,
+    access_expires_at: Option<DateTime<Utc>>,
+    refresh_token_sealed: Option<&str>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE mail_oauth_connections
+            SET access_token_sealed = $2,
+                access_expires_at = $3,
+                refresh_token_sealed = COALESCE($4, refresh_token_sealed),
+                updated_at = now()
+          WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .bind(access_token_sealed)
+    .bind(access_expires_at)
+    .bind(refresh_token_sealed)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// The mail settings of an org, read inside the caller's transaction with the org row locked
+/// (`FOR UPDATE`). A settings save waits for this transaction, so the check and the write of a
+/// connection see the same settings.
+pub async fn get_mail_settings_locked(tx: &mut sqlx::PgConnection, org_id: Uuid) -> Result<serde_json::Value, PdmError> {
+    let v: Option<serde_json::Value> = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT settings->'mail' FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    Ok(v.unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// The values for a new connect flow. The caller hashes the state and the browser secret.
+pub struct NewMailOAuthFlow<'a> {
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub state_hash: &'a str,
+    pub nonce: &'a str,
+    pub pkce_verifier: &'a str,
+    pub browser_hash: &'a str,
+    /// The connection the flow makes: 'google' | 'oidc', its issuer, client ID and JMAP session
+    /// address. Collect refuses when the settings differ from these.
+    pub kind: &'a str,
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub jmap_session_url: &'a str,
+}
+
+/// What the callback needs from a connect flow. The nonce and the PKCE verifier are secrets of
+/// the flow: the Debug output hides them.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthFlowTaken {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub browser_hash: String,
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub jmap_session_url: String,
+}
+
+impl std::fmt::Debug for MailOAuthFlowTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthFlowTaken")
+            .field("id", &self.id)
+            .field("org_id", &self.org_id)
+            .field("admin_user_id", &self.admin_user_id)
+            .field("nonce", &"<hidden>")
+            .field("pkce_verifier", &"<hidden>")
+            .field("browser_hash", &self.browser_hash)
+            .finish()
+    }
+}
+
+/// What the collect call gets for a hand-off. `result_sealed` is the sealed JSON of the connection
+/// (purpose `mail.oauth_flow_result`). The Debug output hides it.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthHandoff {
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub browser_hash: String,
+    pub result_sealed: Option<String>,
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub jmap_session_url: String,
+}
+
+impl std::fmt::Debug for MailOAuthHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthHandoff")
+            .field("org_id", &self.org_id)
+            .field("admin_user_id", &self.admin_user_id)
+            .field("browser_hash", &self.browser_hash)
+            .field("result_sealed", &self.result_sealed.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
+/// The connect flows in progress (not expired and not yet used at the callback): all of them,
+/// and those of one admin.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct MailOAuthFlowCounts {
+    pub total: i64,
+    pub per_admin: i64,
+}
+
+/// Stores a new connect flow. It expires 10 minutes from now (database clock).
+pub async fn insert_mail_oauth_flow(pool: &PgPool, flow: &NewMailOAuthFlow<'_>) -> Result<Uuid, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO mail_oauth_flows
+             (org_id, admin_user_id, state_hash, nonce, pkce_verifier, browser_hash, kind, issuer,
+              client_id, jmap_session_url, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + interval '10 minutes')
+         RETURNING id",
+    )
+    .bind(flow.org_id)
+    .bind(flow.admin_user_id)
+    .bind(flow.state_hash)
+    .bind(flow.nonce)
+    .bind(flow.pkce_verifier)
+    .bind(flow.browser_hash)
+    .bind(flow.kind)
+    .bind(flow.issuer)
+    .bind(flow.client_id)
+    .bind(flow.jmap_session_url)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Counts the connect flows in progress, in total and for one admin.
+pub async fn count_mail_oauth_flows(pool: &PgPool, admin_user_id: Uuid) -> Result<MailOAuthFlowCounts, PdmError> {
+    sqlx::query_as::<_, MailOAuthFlowCounts>(
+        "SELECT count(*) AS total,
+                count(*) FILTER (WHERE admin_user_id = $1) AS per_admin
+           FROM mail_oauth_flows
+          WHERE expires_at > now() AND used_at IS NULL",
+    )
+    .bind(admin_user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Deletes the connect flows that are no longer needed. An uncollected flow holds a sealed live
+/// refresh token, so this runs on every start and callback. Returns how many were deleted.
+pub async fn delete_old_mail_oauth_flows(pool: &PgPool) -> Result<u64, PdmError> {
+    // A flow holds a nonce, a verifier and maybe a sealed result. It goes when its hand-off ended
+    // (a minute of slack), when it was used or collected after its 10 minutes, or, as a backstop,
+    // when it is an hour old. A used flow stays for 2 minutes after it was used, so a slow token
+    // exchange cannot lose its flow, and keeps a live hand-off until that hand-off ends.
+    sqlx::query(
+        "DELETE FROM mail_oauth_flows
+          WHERE created_at < now() - interval '1 hour'
+             OR (handoff_expires_at IS NOT NULL AND handoff_expires_at < now() - interval '1 minute')
+             OR (used_at IS NOT NULL AND used_at < now() - interval '2 minutes'
+                 AND (handoff_expires_at IS NULL OR handoff_expires_at < now()))
+             OR (expires_at < now() AND collected_at IS NOT NULL)",
+    )
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// Takes the flow with this state hash, if it is unused and unexpired, and marks it used in the
+/// same statement. A second call with the same hash finds nothing.
+pub async fn take_mail_oauth_flow_by_state(
+    pool: &PgPool,
+    state_hash: &str,
+) -> Result<Option<MailOAuthFlowTaken>, PdmError> {
+    sqlx::query_as::<_, MailOAuthFlowTaken>(
+        "UPDATE mail_oauth_flows SET used_at = now()
+          WHERE state_hash = $1 AND used_at IS NULL AND expires_at > now()
+         RETURNING id, org_id, admin_user_id, nonce, pkce_verifier, browser_hash, kind, issuer, client_id,
+                   jmap_session_url",
+    )
+    .bind(state_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Sets the hand-off of a flow: its hash, a 60 second expiry (database clock), and the sealed
+/// result. Returns false when no flow has this id.
+pub async fn set_mail_oauth_flow_handoff(
+    pool: &PgPool,
+    flow_id: Uuid,
+    handoff_hash: &str,
+    result_sealed: &str,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE mail_oauth_flows
+            SET handoff_hash = $2,
+                handoff_expires_at = now() + interval '60 seconds',
+                result_sealed = $3
+          WHERE id = $1",
+    )
+    .bind(flow_id)
+    .bind(handoff_hash)
+    .bind(result_sealed)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Takes the flow with this hand-off hash, if it is not collected and not expired, and marks it
+/// collected in the same statement. Every collect attempt uses up the hand-off, also one that
+/// fails later.
+pub async fn take_mail_oauth_flow_by_handoff(
+    pool: &PgPool,
+    handoff_hash: &str,
+) -> Result<Option<MailOAuthHandoff>, PdmError> {
+    // RETURNING shows the new row, so the sealed result is read in the CTE (the old value) and
+    // cleared by the same statement. A collected flow then holds no sealed token.
+    sqlx::query_as::<_, MailOAuthHandoff>(
+        "WITH taken AS (
+             SELECT id, result_sealed FROM mail_oauth_flows
+              WHERE handoff_hash = $1 AND collected_at IS NULL AND handoff_expires_at > now()
+              FOR UPDATE
+         )
+         UPDATE mail_oauth_flows f
+            SET collected_at = now(), result_sealed = NULL
+           FROM taken
+          WHERE f.id = taken.id
+         RETURNING f.org_id, f.admin_user_id, f.browser_hash, taken.result_sealed, f.kind, f.issuer, f.client_id,
+                   f.jmap_session_url",
+    )
+    .bind(handoff_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+#[cfg(test)]
+mod nc_release_note_tests {
+    use super::*;
+
+    fn accepted(note: &str) -> String {
+        let result = clean_nc_release_note(note);
+        assert!(result.is_ok(), "the note was refused: {:?}", result.as_ref().err().map(ToString::to_string));
+        result.unwrap_or_default()
+    }
+
+    #[test]
+    fn release_note_is_trimmed_and_keeps_line_breaks() {
+        assert_eq!(accepted("  first\nsecond\r\n "), "first\nsecond");
+        assert_eq!(accepted(""), "");
+    }
+
+    #[test]
+    fn release_note_holds_at_most_2000_characters() {
+        let max = "a".repeat(NC_RELEASE_NOTE_MAX_CHARS);
+        assert_eq!(accepted(&max).chars().count(), 2000);
+        let too_long = "a".repeat(NC_RELEASE_NOTE_MAX_CHARS + 1);
+        assert!(matches!(clean_nc_release_note(&too_long), Err(PdmError::Validation(_))));
+        // The limit counts characters, not bytes.
+        let wide = "é".repeat(NC_RELEASE_NOTE_MAX_CHARS);
+        assert_eq!(accepted(&wide).chars().count(), NC_RELEASE_NOTE_MAX_CHARS);
+    }
+
+    #[test]
+    fn release_note_refuses_control_characters_except_line_breaks() {
+        assert!(matches!(clean_nc_release_note("a\tb"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_release_note("a\u{7}b"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_release_note("a\u{0}b"), Err(PdmError::Validation(_))));
+    }
+
+    fn prov_input(role: &str, item: u128, sha: &str) -> NcProgramInputIn {
+        NcProgramInputIn {
+            role: role.to_string(),
+            item_id: Uuid::from_u128(item),
+            file_version_id: Uuid::from_u128(item + 1000),
+            sha256: sha.to_string(),
+        }
+    }
+
+    #[test]
+    fn provenance_text_is_trimmed_and_empty_is_none() {
+        let prov = NcProgramProvenance {
+            generator: Some("  CamCraft  ".into()),
+            generator_version: Some("   ".into()),
+            ..Default::default()
+        };
+        let clean = check_nc_provenance(&prov).ok().unwrap_or_default();
+        assert_eq!(clean.generator.as_deref(), Some("CamCraft"));
+        assert_eq!(clean.generator_version, None);
+    }
+
+    #[test]
+    fn provenance_generator_has_a_length_and_no_control_characters() {
+        let long = NcProgramProvenance { generator: Some("g".repeat(101)), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&long), Err(PdmError::Validation(_))));
+        let exact = NcProgramProvenance { generator: Some("g".repeat(100)), ..Default::default() };
+        assert!(check_nc_provenance(&exact).is_ok());
+        let tab = NcProgramProvenance { generator_version: Some("1\t2".into()), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&tab), Err(PdmError::Validation(_))));
+        let nul = NcProgramProvenance { generator: Some("a\u{0}b".into()), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&nul), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn provenance_warnings_count_length_and_text() {
+        let many = NcProgramProvenance {
+            warnings: vec!["w".into(); NC_WARNINGS_MAX + 1],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&many), Err(PdmError::Validation(_))));
+        let max = NcProgramProvenance {
+            warnings: vec!["w".into(); NC_WARNINGS_MAX],
+            ..Default::default()
+        };
+        assert!(check_nc_provenance(&max).is_ok());
+        let long = NcProgramProvenance {
+            warnings: vec!["w".repeat(NC_WARNING_MAX_CHARS + 1)],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&long), Err(PdmError::Validation(_))));
+        let control = NcProgramProvenance { warnings: vec!["a\u{7}b".into()], ..Default::default() };
+        assert!(matches!(check_nc_provenance(&control), Err(PdmError::Validation(_))));
+        let empty = NcProgramProvenance { warnings: vec!["  ".into()], ..Default::default() };
+        assert!(matches!(check_nc_provenance(&empty), Err(PdmError::Validation(_))));
+        let lines = NcProgramProvenance { warnings: vec!["one\ntwo".into()], ..Default::default() };
+        let clean = check_nc_provenance(&lines).ok().unwrap_or_default();
+        assert_eq!(clean.warnings, vec!["one\ntwo".to_string()]);
+    }
+
+    #[test]
+    fn provenance_inputs_count_role_and_digest() {
+        let sha = "A".repeat(64);
+        let many = NcProgramProvenance {
+            inputs: (0..(NC_INPUTS_MAX as u128 + 1))
+                .map(|n| prov_input("setup", n + 1, &"a".repeat(64)))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&many), Err(PdmError::Validation(_))));
+        let bad_role = NcProgramProvenance {
+            inputs: vec![prov_input("driver", 1, &"a".repeat(64))],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&bad_role), Err(PdmError::Validation(_))));
+        let bad_sha = NcProgramProvenance {
+            inputs: vec![prov_input("post", 1, "abc")],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&bad_sha), Err(PdmError::Validation(_))));
+        let upper = NcProgramProvenance {
+            inputs: vec![prov_input("post", 1, &sha)],
+            ..Default::default()
+        };
+        let clean = check_nc_provenance(&upper).ok().unwrap_or_default();
+        assert_eq!(clean.inputs[0].sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn provenance_repeated_item_in_one_role_is_refused() {
+        let repeat = NcProgramProvenance {
+            inputs: vec![
+                prov_input("post", 1, &"a".repeat(64)),
+                prov_input("post", 1, &"b".repeat(64)),
+            ],
+            ..Default::default()
+        };
+        let err = check_nc_provenance(&repeat).err();
+        assert!(matches!(&err, Some(PdmError::Validation(m)) if m.contains("input 2")), "{err:?}");
+        // The same item in another role is fine.
+        let two_roles = NcProgramProvenance {
+            inputs: vec![
+                prov_input("post", 1, &"a".repeat(64)),
+                prov_input("template", 1, &"a".repeat(64)),
+            ],
+            ..Default::default()
+        };
+        assert!(check_nc_provenance(&two_roles).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cam_project_event_tests {
+    use super::*;
+
+    fn valid() -> CamProjectEventIn {
+        CamProjectEventIn {
+            id: Uuid::nil(),
+            event: "built".into(),
+            item_id: Uuid::nil(),
+            file_version_id: Uuid::nil(),
+            sha256: "a".repeat(64),
+            inputs: vec![],
+            warnings: vec![],
+            happened_at: Utc::now().timestamp(),
+        }
+    }
+
+    fn refused(input: &CamProjectEventIn) -> bool {
+        check_cam_project_event(input, Utc::now()).is_err()
+    }
+
+    #[test]
+    fn a_valid_event_passes() {
+        assert!(!refused(&valid()));
+    }
+
+    #[test]
+    fn the_event_is_built_or_refreshed() {
+        let mut other = valid();
+        other.event = "released".into();
+        assert!(refused(&other));
+        let mut refreshed = valid();
+        refreshed.event = "refreshed".into();
+        assert!(!refused(&refreshed));
+    }
+
+    #[test]
+    fn happened_at_is_from_2020_and_at_most_a_day_ahead() {
+        let mut early = valid();
+        early.happened_at = 1_577_836_799;
+        assert!(refused(&early));
+        let mut two_days = valid();
+        two_days.happened_at = Utc::now().timestamp() + 2 * 86_400;
+        assert!(refused(&two_days));
+        let mut ahead = valid();
+        ahead.happened_at = Utc::now().timestamp() + 3_600;
+        assert!(!refused(&ahead));
+    }
+}
+
+// ── Project paths ───────────────────────────────────────────────────────
+//
+// A project path is `Project/folder/.../file`. Each name compares without case through the key
+// columns of migration 0051 (`projects.name_key`, `folders.name_key`, `items.path_key`). A row
+// with a null key has no path, so no lookup here finds it.
+
+/// What a project path resolves to. `item_id` is set only when every folder and the item exist.
+#[derive(Debug, Clone)]
+pub struct ResolvedPath {
+    pub project_id: Uuid,
+    pub item_id: Option<Uuid>,
+}
+
+/// Follow a project path in one organization. `None` when no project has the name. A missing
+/// folder or item gives `item_id: None`.
+pub async fn resolve_project_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    parts: &ProjectPathParts,
+) -> Result<Option<ResolvedPath>, PdmError> {
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let folder: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        let Some(id) = folder else {
+            return Ok(Some(ResolvedPath { project_id, item_id: None }));
+        };
+        parent = Some(id);
+    }
+    let item_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM items i JOIN files f ON f.item_id = i.id
+         WHERE i.project_id = $1 AND i.folder_id IS NOT DISTINCT FROM $2 AND i.path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(Some(ResolvedPath { project_id, item_id }))
+}
+
+/// The path of one item as stored, `Project/folder/.../file`. `None` when the item has no path: it
+/// has no file record, or its project, a folder above it or its file name has no name key. The rules
+/// are those of [`item_paths_page`], so both give the same path. The walk up the folders stops after
+/// 1000 levels.
+pub async fn item_path(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE up(id, parent_id, name, keyed, depth) AS (
+             SELECT f.id, f.parent_id, f.name::text, f.name_key IS NOT NULL, 1
+               FROM items i JOIN folders f ON f.id = i.folder_id
+              WHERE i.id = $2
+             UNION ALL
+             SELECT p.id, p.parent_id, p.name::text, p.name_key IS NOT NULL, up.depth + 1
+               FROM folders p JOIN up ON p.id = up.parent_id
+              WHERE up.depth < 1000
+         )
+         SELECT pr.name || '/'
+                || COALESCE((SELECT string_agg(up.name, '/' ORDER BY up.depth DESC) FROM up) || '/', '')
+                || fl.filename
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+          WHERE i.id = $2 AND i.org_id = $1 AND i.path_key IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM up WHERE NOT up.keyed)
+            AND (i.folder_id IS NULL OR EXISTS (SELECT 1 FROM up WHERE up.parent_id IS NULL))",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The items with a path, with the path as stored. Folders count only with a name key, and only
+/// when every folder above them has one too. Used by the page query and its count. [`item_path`]
+/// follows the same rules for one item.
+const PATHED_ITEMS: &str = "WITH RECURSIVE fp(id, path) AS (
+         SELECT f.id, f.name::text FROM folders f
+          WHERE f.org_id = $1 AND f.parent_id IS NULL AND f.name_key IS NOT NULL
+         UNION ALL
+         SELECT c.id, fp.path || '/' || c.name::text FROM folders c JOIN fp ON c.parent_id = fp.id
+          WHERE c.name_key IS NOT NULL
+     ),
+     pathed AS (
+         SELECT i.id AS item_id, pr.name || '/' || COALESCE(fp.path || '/', '') || fl.filename AS path
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+           LEFT JOIN fp ON fp.id = i.folder_id
+          WHERE i.org_id = $1 AND i.path_key IS NOT NULL
+            AND (i.folder_id IS NULL OR fp.id IS NOT NULL)
+     )";
+
+/// One item with a path: its id and the path as stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathRow {
+    pub item_id: Uuid,
+    pub path: String,
+}
+
+/// One page of items that have a path, sorted by path, and the total of such items.
+pub async fn item_paths_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<PathRow>, i64), PdmError> {
+    let rows = sqlx::query_as::<_, PathRow>(&format!(
+        "{PATHED_ITEMS} SELECT item_id, path FROM pathed ORDER BY path, item_id LIMIT $2 OFFSET $3"
+    ))
+    .bind(org_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let total: i64 = sqlx::query_scalar(&format!("{PATHED_ITEMS} SELECT count(*) FROM pathed"))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok((rows, total))
+}
+
+/// The head version of one item. `version` is the same object as `head_version` in
+/// `GET /items/{id}`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ItemHeadVersion {
+    pub item_id: Uuid,
+    #[sqlx(flatten)]
+    pub version: pdm_core::VersionDetail,
+}
+
+/// The head version of each of the given items. An item with no version has no row.
+pub async fn head_version_details(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<ItemHeadVersion>, PdmError> {
+    let mut heads = sqlx::query_as::<_, ItemHeadVersion>(&format!(
+        "SELECT DISTINCT ON (f.item_id) f.item_id, {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+          WHERE f.item_id = ANY($1)
+          ORDER BY f.item_id, v.seq DESC"
+    ))
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for head in &mut heads {
+        head.version.filename = pdm_core::version_filename(&head.version.filename, &head.version.native_format);
+    }
+    Ok(heads)
+}
+
+/// A live lease with its holder, for `GET /items/paths`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathLease {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+/// The live leases on the given items, with their holders.
+pub async fn path_leases(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<PathLease>, PdmError> {
+    sqlx::query_as::<_, PathLease>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.acquired_at, l.lease_expires_at
+           FROM file_locks l JOIN users u ON u.id = l.user_id
+          WHERE l.item_id = ANY($1) AND l.lease_expires_at > now()",
+    )
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// A new item at a project path, in one transaction. The project must exist. Missing folders
+/// are made. The path is checked free (`path_taken`, 409) and the item and its file record are
+/// written. The file record reserves the path through the key columns of migration 0051.
+///
+/// The project's advisory lock (`pdm-names:<project id>`, the same key the triggers use) keeps
+/// two path changes in one project apart. A clash that the database still finds is a unique
+/// violation, which the API turns into 409.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_item_at_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    owner_id: Uuid,
+    path: &str,
+    parts: &ProjectPathParts,
+    part_number: &str,
+    description: &str,
+    classification: &str,
+    mime: &str,
+) -> Result<Item, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Err(PdmError::not_found_because("no_project", format!("project {:?}", parts.project)));
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pdm-names:' || $1::text))")
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        let id = match existing {
+            Some(id) => id,
+            None => sqlx::query_scalar(
+                "INSERT INTO folders (org_id, project_id, parent_id, name) VALUES ($1, $2, $3, $4)
+                 RETURNING id",
+            )
+            .bind(org_id)
+            .bind(project_id)
+            .bind(parent)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        };
+        parent = Some(id);
+    }
+
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items
+         WHERE project_id = $1 AND folder_id IS NOT DISTINCT FROM $2 AND path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if taken.is_some() {
+        return Err(PdmError::conflict_because("path_taken", format!("{path} is already in the PDM")));
+    }
+
+    let item = sqlx::query_as::<_, Item>(
+        "INSERT INTO items (org_id, project_id, folder_id, part_number, description, classification, owner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, org_id, project_id, folder_id, part_number, description, classification, doc_id,
+                   lifecycle_state, owner_id, created_at, updated_at, archived_at",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(parent)
+    .bind(part_number)
+    .bind(description)
+    .bind(classification)
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query("INSERT INTO files (item_id, filename, mime_type) VALUES ($1, $2, $3)")
+        .bind(item.id)
+        .bind(&parts.file)
+        .bind(mime)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(item)
 }

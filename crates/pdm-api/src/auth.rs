@@ -22,6 +22,10 @@ pub struct Authed {
     pub user: Option<User>,
     pub token_id: Uuid,
     pub scopes: String,
+    /// An outside account. It reaches only the routes in `outside::ALLOWED`, and only in the
+    /// projects it is a member of. The kind is read from the database on every request, so a
+    /// change applies at once. False for a token with no user behind it.
+    pub outside: bool,
 }
 
 impl Authed {
@@ -41,8 +45,23 @@ fn is_public(path: &str) -> bool {
     path == "/healthz"
         || path == "/readyz"
         || path == "/version"
+        || path == "/capabilities"
         || path == "/"
         || path == "/auth/login"
+        // Company sign-in: the config, the start, the provider's return and the collect. Exact paths only.
+        || path == "/auth/oidc/config"
+        || path == "/auth/oidc/start"
+        || path == "/auth/oidc/callback"
+        || path == "/auth/oidc/collect"
+        // The mailbox connect callback: the provider's return. Exact path only.
+        || path == "/auth/oauth/mail/callback"
+        // A one-time password link is used before any sign-in (see routes::password_link_use).
+        || path == "/auth/password-link/check"
+        || path == "/auth/password-link"
+        // Desktop client sign-in: starting a request and collecting its token. Exact paths only.
+        // Approving and refusing need a signed-in user.
+        || path == "/auth/device/start"
+        || path == "/auth/device/token"
         || path.starts_with("/static/")
         // The bundled SolidCraft web editor's design-link fetch sends no token; the link
         // carries an expiry and a signature instead (see public_design_download).
@@ -51,6 +70,10 @@ fn is_public(path: &str) -> bool {
         || path == "/public/branding"
         || path == "/public/branding.css"
         || path == "/public/branding/logo"
+        // Leaver sync: the identity provider's SCIM calls carry the SCIM token, not a user token.
+        // The scim module checks that token on every route.
+        || path == "/scim/v2"
+        || path.starts_with("/scim/v2/")
 }
 
 /// Axum middleware: validate the Bearer token, inject `Authed`.
@@ -115,6 +138,13 @@ pub async fn auth_middleware(
         None => None,
     };
 
+    // The account's kind. Any kind other than "staff" counts as outside. A failed read refuses the
+    // request, so an outside account is never taken for staff.
+    let outside = match &user {
+        Some(u) => pdm_db::user_kind(&state.pool, u.id).await?.is_none_or(|k| k != "staff"),
+        None => false,
+    };
+
     // Fire-and-forget last-used update; do not fail the request on it. Opening the live-updates
     // stream is not use: a page left open must not keep an idle sign-in alive by reconnecting.
     if path != "/events/stream" {
@@ -130,6 +160,7 @@ pub async fn auth_middleware(
         user,
         token_id: tok.id,
         scopes: tok.scopes,
+        outside,
     };
     let mut req = req;
     req.extensions_mut().insert(authed);
@@ -155,13 +186,21 @@ mod tests {
             "/healthz",
             "/readyz",
             "/version",
+            "/capabilities",
             "/",
             "/auth/login",
+            "/auth/password-link",
+            "/auth/password-link/check",
+            "/auth/device/start",
+            "/auth/device/token",
             "/static/app.js",
             "/public/design/v/f.solvecraft",
             "/public/branding",
             "/public/branding.css",
             "/public/branding/logo",
+            "/scim/v2",
+            "/scim/v2/Users",
+            "/scim/v2/Users/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
         ] {
             assert!(is_public(path), "{path} should be public");
         }
@@ -175,6 +214,16 @@ mod tests {
             "/public",
             "/me",
             "/auth/logout",
+            "/auth/password-link/checkx",
+            "/auth/password-linkx",
+            "/auth/device/start/x",
+            "/auth/device/tokens",
+            "/me/tokens",
+            "/me/tokens/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+            "/users/u1/password-link",
+            "/scim/v2x",
+            "/scim/v20/Users",
+            "/scim/status",
         ] {
             assert!(!is_public(path), "{path} should need a token");
         }

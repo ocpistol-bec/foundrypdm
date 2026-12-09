@@ -172,12 +172,12 @@ async fn e2e_where_used_lists_programs_nests_and_jobs_with_their_versions() {
     }
     let (item, unused) = (&items[0], &items[1]);
 
-    // An item that nothing uses has three empty lists.
+    // An item that nothing uses has four empty lists.
     let (s, v) = where_used(&c, &ed, unused).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v["where_used"],
-        json!({ "nc_programs": [], "nests": [], "production_jobs": [] })
+        json!({ "assemblies": [], "nc_programs": [], "nests": [], "production_jobs": [] })
     );
 
     // v1, then v2 as a design change. The NC program and its job use v1, the nest uses v2.
@@ -228,6 +228,20 @@ async fn e2e_where_used_lists_programs_nests_and_jobs_with_their_versions() {
         .or_else(|| nest["laser_nest"]["id"].as_str())
         .expect("nest id")
         .to_string();
+
+    // Below the editor role, an unreleased NC program is not listed. The editor releases it.
+    let (s, v) = where_used(&c, &viewer, item).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["where_used"]["nc_programs"], json!([]), "unreleased: {v}");
+    let (s, rel) = send(
+        &c,
+        Method::POST,
+        &format!("/nc-programs/{nc}/release"),
+        &admin_token(),
+        Some(json!({})),
+    )
+    .await;
+    assert!(s.is_success(), "release the NC program: {s} {rel}");
 
     // A viewer reads the same lists, each row with the version it uses.
     let (s, v) = where_used(&c, &viewer, item).await;

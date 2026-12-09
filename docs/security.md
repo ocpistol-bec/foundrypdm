@@ -11,6 +11,10 @@
   set. `POST /auth/logout` deletes it at once. Tokens an
   administrator or `pdm-cli create-token` issues (`kind = 'api'`) are for CAD connectors, agents
   and scripts and never expire on their own.
+- **One-time password links.** An invitation or a new-password link works once and until it
+  expires. Setting a password, by a link or otherwise, voids the user's unused links. An invitation lasts 72 hours by default (`PDM_INVITE_LINK_HOURS`), and a new-password
+  link lasts 60 minutes by default (`PDM_RESET_LINK_MINUTES`). Only its SHA-256 is stored. Using
+  it ends the user's web sign-ins.
 - **Passwords:** Argon2id (`m=19MiB, t=2, p=1`). Optional (users can be token-only, e.g. via
   `service_accounts` / `pdm-cli create-token`).
 - **OIDC** is a later hardening item (provider TBD; keep Argon2id as fallback).
@@ -56,6 +60,16 @@
     (which runs the CAD CLI on the host). Everyone else sees the PDM build, the CAD CLI
     version, the GPU policy and their own organization's counts.
 
+- **Outside accounts.** An outside account has `users.kind = 'outside'` and always the viewer role.
+  The database enforces the role (`users_outside_are_viewers`). The API gate
+  (`crates/pdm-api/src/outside.rs`) runs before the role check and before every handler. It
+  refuses every route that is not in its allowlist with `403`. For the listed routes, it checks
+  that the account is a member of the project that holds the id in the path. A project, item or
+  version that the account may not see answers `404`, the same as a missing id. Each file download
+  is recorded in the audit log as `outside.download`. The record is written before the file is
+  sent. Staff accounts are not affected by the gate. The kind is read from the database on every
+  request, so a change applies at once.
+
 Outside systems, such as a CRM or an ERP, authenticate with an API token of a user account made for them. The token takes the place of a password. To create projects and set external IDs, that user needs the editor role. The editor role also allows other edits. A token of a viewer can read data but cannot write. Disabling the user stops its tokens. API tokens do not expire on their own. API tokens store scopes, but the server does not check them yet. A read-only or create-only token needs that check.
 
 ## Data & storage
@@ -65,6 +79,11 @@ Outside systems, such as a CRM or an ERP, authenticate with an API token of a us
 - **Credential exposure:** MinIO/S3 credentials stay server-side (`PDM_S3_*`); the browser/portal never
   sees them — files move through PDM's blob endpoints, not direct S3 (the roadmap item "do not expose
   object-storage credentials to the browser" is met by the current design).
+
+- **Company sign-in checks the provider's token.** The server accepts only RS256 and ES256 ID tokens from the configured issuer, and it checks the audience, expiry, issue time and nonce. The callback address carries the provider's code and state, so the request log records the method and path only. A company sign-in never links an outside account, and a linked account must belong to the organization that `PDM_OIDC_ORG` names. See `docs/company-sign-in.md`.
+- **A mailbox sign-in stores a long-lived grant.** The refresh token of a connected mailbox lets the server send mail as the company. The server seals it with the settings key, and it refuses a connect when the key is not ready. A connection is bound to its settings, so a changed address gets no token. A failed callback or collect counts only against its own address throttle. Disconnecting the mailbox asks the provider to revoke the grant, and says whether that worked. See `docs/mail-accounts.md`.
+- **Leaver sync has its own token.** The identity provider calls `/scim/v2` with a bearer token from `PDM_SCIM_TOKEN_FILE`. A wrong token counts only against its own address throttle, so it cannot lock password sign-in. A disabled user loses its web sign-ins, API tokens and unused password links at once. Leaver sync never creates an account, sets a role or sets a password. See `docs/company-sign-in.md`.
+- **Mail secrets can be sealed.** With a settings key set, the SMTP password and the JMAP token are stored with AES-256-GCM. The key is read from a file outside the database (`PDM_SETTINGS_KEY_FILE`), and it stays out of database backups. Without a key, they are stored in plain text, and the portal warns about it. Secrets stored before the key was set remain in old backups, so change them at the provider. See `docs/docker-server.md`, "Settings key".
 
 ## Transport
 - CAD client (desktop) uses **ureq with platform TLS + certificate validation** (https only for

@@ -39,6 +39,25 @@ const MIGRATION_0033: &str = include_str!("../migrations/0033_approval_release.s
 const MIGRATION_0034: &str = include_str!("../migrations/0034_job_progress.sql");
 const MIGRATION_0035: &str = include_str!("../migrations/0035_project_external_ids.sql");
 const MIGRATION_0036: &str = include_str!("../migrations/0036_nest_in_cutouts.sql");
+const MIGRATION_0037: &str = include_str!("../migrations/0037_sign_in_failures.sql");
+const MIGRATION_0038: &str = include_str!("../migrations/0038_outside_accounts.sql");
+const MIGRATION_0039: &str = include_str!("../migrations/0039_password_links.sql");
+const MIGRATION_0040: &str = include_str!("../migrations/0040_oidc_sign_in.sql");
+const MIGRATION_0041: &str = include_str!("../migrations/0041_scim.sql");
+const MIGRATION_0042: &str = include_str!("../migrations/0042_mail_oauth.sql");
+const MIGRATION_0043: &str = include_str!("../migrations/0043_nest_layer_roles.sql");
+const MIGRATION_0044: &str = include_str!("../migrations/0044_job_cancel.sql");
+const MIGRATION_0045: &str = include_str!("../migrations/0045_nc_program_releases.sql");
+const MIGRATION_0046: &str = include_str!("../migrations/0046_nc_program_pulls.sql");
+const MIGRATION_0047: &str = include_str!("../migrations/0047_nc_program_floor_edits.sql");
+const MIGRATION_0048: &str = include_str!("../migrations/0048_nc_program_provenance.sql");
+const MIGRATION_0049: &str = include_str!("../migrations/0049_cam_project_events.sql");
+const MIGRATION_0050: &str = include_str!("../migrations/0050_device_sign_in.sql");
+const MIGRATION_0051: &str = include_str!("../migrations/0051_name_rules.sql");
+const MIGRATION_0052: &str = include_str!("../migrations/0052_lease_session.sql");
+const MIGRATION_0053: &str = include_str!("../migrations/0053_nc_program_checks.sql");
+const MIGRATION_0054: &str = include_str!("../migrations/0054_version_workstation.sql");
+const MIGRATION_0055: &str = include_str!("../migrations/0055_version_references.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -100,6 +119,25 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (34, MIGRATION_0034),
         (35, MIGRATION_0035),
         (36, MIGRATION_0036),
+        (37, MIGRATION_0037),
+        (38, MIGRATION_0038),
+        (39, MIGRATION_0039),
+        (40, MIGRATION_0040),
+        (41, MIGRATION_0041),
+        (42, MIGRATION_0042),
+        (43, MIGRATION_0043),
+        (44, MIGRATION_0044),
+        (45, MIGRATION_0045),
+        (46, MIGRATION_0046),
+        (47, MIGRATION_0047),
+        (48, MIGRATION_0048),
+        (49, MIGRATION_0049),
+        (50, MIGRATION_0050),
+        (51, MIGRATION_0051),
+        (52, MIGRATION_0052),
+        (53, MIGRATION_0053),
+        (54, MIGRATION_0054),
+        (55, MIGRATION_0055),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {

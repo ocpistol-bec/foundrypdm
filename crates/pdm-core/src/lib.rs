@@ -27,6 +27,15 @@ pub enum PdmError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A conflict with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("conflict: {message}")]
+    ConflictBecause { reason: &'static str, message: String },
+    /// A 404 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("not found: {message}")]
+    NotFoundBecause { reason: &'static str, message: String },
+    /// A 400 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("bad request: {message}")]
+    BadRequestBecause { reason: &'static str, message: String },
     #[error("authentication failed")]
     AuthFailed,
     /// A web sign-in that was idle too long or reached its lifetime.
@@ -42,48 +51,407 @@ pub enum PdmError {
     IntegrityMismatch { expected: String, actual: String },
     #[error("validation error: {0}")]
     Validation(String),
+    /// The org ended the task before it finished. Not a failure: no retry.
+    #[error("task ended")]
+    Cancelled,
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// Too many failed sign-ins: try again after `retry_after_secs`.
+    #[error("{message}")]
+    TooManyRequests { retry_after_secs: i64, message: String },
+    /// A password link that can't be used. One answer covers every case (unknown, used, expired,
+    /// replaced, or an account that is off), so a guesser learns nothing from it.
+    #[error("This link can't be used. It has expired, was already used, or was replaced. Ask an administrator for a new one.")]
+    LinkUnusable,
 }
 
 impl PdmError {
+    /// A 409 whose kind a client can act on without reading the message. Reasons in use:
+    /// `settings_key_not_set`, `settings_key_broken`, `settings_secret_unreadable`.
+    pub fn conflict_because(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::ConflictBecause { reason, message: message.into() }
+    }
+
+    /// A 404 whose kind a client can act on without reading the message. Reason in use: `expired`
+    /// (a device sign-in request that is unknown, expired or already used).
+    pub fn not_found_because(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::NotFoundBecause { reason, message: message.into() }
+    }
+
+    /// The machine-readable reason, for the errors that carry one. The API sends it as
+    /// `error.reason`.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::ConflictBecause { reason, .. }
+            | Self::NotFoundBecause { reason, .. }
+            | Self::BadRequestBecause { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::NotFound(_) => 404,
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => 404,
             Self::Conflict(_) => 409,
+            Self::ConflictBecause { .. } => 409,
             Self::AuthFailed => 401,
             Self::SessionExpired => 401,
             Self::BadCredentials => 401,
             Self::Forbidden(_) => 403,
-            Self::BadRequest(_) => 400,
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => 400,
             Self::IntegrityMismatch { .. } => 422,
             Self::Validation(_) => 422,
+            Self::Cancelled => 409,
             Self::Db(_) => 500,
             Self::Storage(_) => 502,
             Self::Internal(_) => 500,
+            Self::TooManyRequests { .. } => 429,
+            Self::LinkUnusable => 400,
         }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotFound(_) => "not_found",
-            Self::Conflict(_) => "conflict",
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => "not_found",
+            Self::Conflict(_) | Self::ConflictBecause { .. } => "conflict",
             Self::AuthFailed => "auth_failed",
             Self::SessionExpired => "session_expired",
             Self::BadCredentials => "bad_credentials",
             Self::Forbidden(_) => "forbidden",
-            Self::BadRequest(_) => "bad_request",
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => "bad_request",
             Self::IntegrityMismatch { .. } => "integrity_mismatch",
             Self::Validation(_) => "validation",
+            Self::Cancelled => "cancelled",
             Self::Db(_) => "db_error",
             Self::Storage(_) => "storage_error",
             Self::Internal(_) => "internal",
+            Self::TooManyRequests { .. } => "too_many_requests",
+            Self::LinkUnusable => "link_unusable",
         }
     }
+}
+
+// ── Names ────────────────────────────────────────────────────────────────
+
+/// Why `name` can't be a project, folder or file name, or `None` when it can.
+///
+/// One rule set for every client. A name is 1 to 255 bytes, has no control character and none
+/// of `<>:"/\|?*`, does not end in a dot or a space, is not `.` or `..`, and is not a reserved
+/// Windows device name (`CON`, `COM1`, `LPT9` and so on), also with an extension. The text is a
+/// short reason that follows "<what> name ".
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name.len() > 255 {
+        return Some("is longer than 255 bytes");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character");
+    }
+    if name == "." || name == ".." {
+        return Some("is . or ..");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends in a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Some("is a reserved device name such as CON");
+    }
+    None
+}
+
+/// Check a name before a write. `what` names the kind of name ("Project", "Folder", "File").
+/// A bad name answers 400 with reason `bad_name` and a message such as "Folder name ends in a
+/// dot or a space."
+pub fn check_name(what: &str, name: &str) -> Result<(), PdmError> {
+    match name_problem(name) {
+        None => Ok(()),
+        Some(problem) => Err(PdmError::BadRequestBecause {
+            reason: "bad_name",
+            message: format!("{what} name {problem}."),
+        }),
+    }
+}
+
+/// A project path, `Project/folder/.../file`, split into its parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPathParts {
+    pub project: String,
+    pub folders: Vec<String>,
+    pub file: String,
+}
+
+/// Split and check a project path. Parts are separated by `/` only. The path needs at least a
+/// project and a file name, and each part must pass [`name_problem`]. A bad part answers 400 with
+/// reason `bad_name`. A path with too few parts answers 400 with no reason.
+pub fn split_project_path(path: &str) -> Result<ProjectPathParts, PdmError> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 2 {
+        return Err(PdmError::BadRequest(format!(
+            "path {path:?} needs a project and a file name: Project/folder/file"
+        )));
+    }
+    for part in &parts {
+        if let Some(problem) = name_problem(part) {
+            return Err(PdmError::BadRequestBecause {
+                reason: "bad_name",
+                message: format!("path part {part:?} {problem}."),
+            });
+        }
+    }
+    let last = parts.len() - 1;
+    Ok(ProjectPathParts {
+        project: parts[0].to_string(),
+        folders: parts[1..last].iter().map(|s| s.to_string()).collect(),
+        file: parts[last].to_string(),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod path_tests {
+    use super::*;
+
+    fn bad_name_message(path: &str) -> String {
+        match split_project_path(path) {
+            Err(PdmError::BadRequestBecause { reason: "bad_name", message }) => message,
+            other => panic!("{path:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_needs_a_project_and_a_file_name() {
+        let parts = split_project_path("Paths/Bracket.sc").unwrap();
+        assert_eq!(parts.project, "Paths");
+        assert!(parts.folders.is_empty());
+        assert_eq!(parts.file, "Bracket.sc");
+        assert!(matches!(split_project_path("Paths"), Err(PdmError::BadRequest(_))));
+        assert!(matches!(split_project_path(""), Err(PdmError::BadRequest(_))));
+    }
+
+    #[test]
+    fn folders_sit_between_the_project_and_the_file() {
+        let parts = split_project_path("P/Sub/Deep/Bracket.sc").unwrap();
+        assert_eq!(parts.folders, vec!["Sub".to_string(), "Deep".to_string()]);
+        assert_eq!(parts.file, "Bracket.sc");
+    }
+
+    #[test]
+    fn only_the_slash_separates_parts() {
+        assert!(split_project_path("P\\Sub\\Bracket.sc").is_err());
+        assert_eq!(bad_name_message("P\\Sub/Bracket.sc"), "path part \"P\\\\Sub\" has a character that is not allowed: < > : \" / \\ | ? * or a control character.");
+    }
+
+    #[test]
+    fn a_bad_part_gives_its_problem() {
+        assert_eq!(
+            bad_name_message("P/CON/Bracket.sc"),
+            "path part \"CON\" is a reserved device name such as CON."
+        );
+        assert_eq!(bad_name_message("P/Trail./x.sc"), "path part \"Trail.\" ends in a dot or a space.");
+    }
+
+    #[test]
+    fn empty_parts_are_refused() {
+        assert_eq!(bad_name_message("P//Bracket.sc"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("P/Sub/"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("/Bracket.sc"), "path part \"\" is empty.");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        assert_eq!(name_problem(""), Some("is empty"));
+    }
+
+    #[test]
+    fn a_name_is_at_most_255_bytes() {
+        assert!(name_problem(&"a".repeat(255)).is_none());
+        assert_eq!(name_problem(&"a".repeat(256)), Some("is longer than 255 bytes"));
+        // 128 two-byte letters are 256 bytes, though only 128 characters.
+        assert_eq!(name_problem(&"é".repeat(128)), Some("is longer than 255 bytes"));
+    }
+
+    #[test]
+    fn separators_and_windows_characters_are_refused() {
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a/b", "a\\b", "a|b", "a?b", "a*b", "a\tb", "a\u{7f}b"] {
+            assert_eq!(
+                name_problem(bad),
+                Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dot_or_a_space_at_the_end_is_refused() {
+        assert_eq!(name_problem("Trail."), Some("ends in a dot or a space"));
+        assert_eq!(name_problem("Trail "), Some("ends in a dot or a space"));
+    }
+
+    #[test]
+    fn a_dot_name_is_refused() {
+        assert_eq!(name_problem("."), Some("is . or .."));
+        assert_eq!(name_problem(".."), Some("is . or .."));
+    }
+
+    #[test]
+    fn a_reserved_device_name_is_refused_with_or_without_case_or_extension() {
+        for bad in ["CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "Lpt5", "con.txt", "Lpt1.sc", "NUL.tar.gz"] {
+            assert_eq!(name_problem(bad), Some("is a reserved device name such as CON"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_device_names_are_allowed() {
+        for good in ["COM0", "COM10", "LPT", "CONTROL", "console", "Nuts", "auxiliary.sc", "com1x"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn good_names_pass() {
+        for good in ["Bracket", "Bracket Plate 2", "v1.2.sc", "Ünïcode Teil", "件", "a.b.c", ".hidden", "Parts"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn check_name_gives_a_bad_name_reason_and_a_plain_message() {
+        let err = check_name("Folder", "Trail.").err();
+        assert_eq!(err.as_ref().and_then(PdmError::reason), Some("bad_name"));
+        assert_eq!(
+            err.map(|e| e.to_string()),
+            Some("bad request: Folder name ends in a dot or a space.".to_string())
+        );
+        assert!(check_name("Folder", "Parts").is_ok());
+    }
+}
+
+// ── Passwords ────────────────────────────────────────────────────────────
+
+/// The least password length when no setting says otherwise.
+pub const PASSWORD_MIN_DEFAULT: usize = 4;
+/// The greatest least length a setting may give.
+pub const PASSWORD_MIN_LIMIT: usize = 1024;
+/// The longest password taken (NIST and OWASP: allow at least 64).
+pub const PASSWORD_MAX_CHARS: usize = 1024;
+
+/// A short list of very common passwords, of 8 characters or more. It is not a breach list.
+const COMMON_PASSWORDS: &[&str] = &[
+    "password", "password1", "password12", "password123", "passw0rd", "12345678", "123456789", "1234567890",
+    "11111111", "00000000", "87654321", "qwerty12", "qwerty123", "qwertyuiop", "1q2w3e4r", "1qaz2wsx",
+    "zaq12wsx", "asdfghjk", "abc12345", "abcd1234", "iloveyou", "sunshine", "princess", "football",
+    "baseball", "welcome1", "welcome123", "admin123", "letmein1", "changeme", "trustno1", "superman",
+    "starwars", "computer", "michelle", "jennifer", "whatever", "internet",
+];
+
+/// The rules a new password must pass. The defaults keep the server's older rule: at least 4
+/// characters, with no other check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordRules {
+    /// The least number of characters (`PDM_PASSWORD_MIN_LENGTH`).
+    pub min_chars: usize,
+    /// Also refuse the common passwords, the account's email and the part of it before "@"
+    /// (`PDM_PASSWORD_REFUSE_COMMON`).
+    pub refuse_common: bool,
+}
+
+impl Default for PasswordRules {
+    fn default() -> Self {
+        PasswordRules {
+            min_chars: PASSWORD_MIN_DEFAULT,
+            refuse_common: false,
+        }
+    }
+}
+
+/// The password settings, read once when the server or the CLI starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordSettings {
+    pub rules: PasswordRules,
+    /// A new password ends the account's other portal (web) sessions (`PDM_PASSWORD_ENDS_SESSIONS`).
+    /// API tokens and device tokens stay.
+    pub ends_sessions: bool,
+}
+
+impl PasswordSettings {
+    /// Read the settings from the environment. The second value names a setting that was not
+    /// usable, so that the caller can log it.
+    pub fn from_env() -> (PasswordSettings, Option<String>) {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// The settings from a lookup of the variables. A missing value keeps the default. A value
+    /// that is not a whole number from 4 to 1024 keeps the default and gives a warning. A flag is
+    /// on only for `1` or `true`.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> (PasswordSettings, Option<String>) {
+        let flag = |key: &str| get(key).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        let (min_chars, warning) = match get("PDM_PASSWORD_MIN_LENGTH") {
+            None => (PASSWORD_MIN_DEFAULT, None),
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(n) if (PASSWORD_MIN_DEFAULT..=PASSWORD_MIN_LIMIT).contains(&n) => (n, None),
+                _ => (
+                    PASSWORD_MIN_DEFAULT,
+                    Some(format!(
+                        "PDM_PASSWORD_MIN_LENGTH must be a whole number from {PASSWORD_MIN_DEFAULT} to \
+                         {PASSWORD_MIN_LIMIT}; using {PASSWORD_MIN_DEFAULT}"
+                    )),
+                ),
+            },
+        };
+        let settings = PasswordSettings {
+            rules: PasswordRules {
+                min_chars,
+                refuse_common: flag("PDM_PASSWORD_REFUSE_COMMON"),
+            },
+            ends_sessions: flag("PDM_PASSWORD_ENDS_SESSIONS"),
+        };
+        (settings, warning)
+    }
+}
+
+/// Why a new password is not taken, or `None` when it passes. The length counts characters, not
+/// bytes. The longest password is refused under any rules. With `refuse_common`, the account's
+/// email (or the part before "@") and the common passwords are refused too, without regard to case.
+pub fn password_problem(password: &str, rules: &PasswordRules, email: &str) -> Option<String> {
+    let n = password.chars().count();
+    if n < rules.min_chars {
+        return Some(format!("the password must be at least {} characters", rules.min_chars));
+    }
+    if n > PASSWORD_MAX_CHARS {
+        return Some(format!("the password can't be longer than {PASSWORD_MAX_CHARS} characters"));
+    }
+    if !rules.refuse_common {
+        return None;
+    }
+    let lower = password.to_lowercase();
+    let email = email.trim().to_lowercase();
+    let name = email.split('@').next().unwrap_or("");
+    if !email.is_empty() && (lower == email || (!name.is_empty() && lower == name)) {
+        return Some("the password can't be the account's email address or the part before \"@\"".into());
+    }
+    if COMMON_PASSWORDS.contains(&lower.as_str()) {
+        return Some("that is one of the most common passwords. Choose another one".into());
+    }
+    None
 }
 
 // ── Entities ─────────────────────────────────────────────────────────────
@@ -213,6 +581,19 @@ pub struct Folder {
     pub project_id: Uuid,
     pub parent_id: Option<Uuid>,
     pub name: String,
+}
+
+/// A project member: an outside account that may view and download the project.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProjectMember {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    /// "staff" or "outside". Members are outside accounts.
+    pub kind: String,
+    pub active: bool,
+    pub granted_by: Option<Uuid>,
+    pub granted_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -372,6 +753,63 @@ pub struct VersionDetail {
     pub filename: String,
     /// Display name (falling back to email) of the version's author.
     pub author_name: String,
+    /// The workstation that checked the version in. Null for older versions and for a check-in
+    /// that named none.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// How many items this version uses (distinct items, from its references).
+    #[serde(default)]
+    pub reference_items: i64,
+}
+
+/// The most versions one check-in may list as used.
+pub const MAX_VERSION_REFERENCES: usize = 5000;
+
+/// The most times one version may use another version.
+pub const MAX_REFERENCE_OCCURRENCES: i32 = 1_000_000;
+
+/// The kinds a reference may have. A reference with no kind is a `model`.
+pub const VERSION_REFERENCE_KINDS: [&str; 3] = ["model", "assembly", "drawing"];
+
+/// One version that a check-in uses: the version, how many times, and the kind of use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionReference {
+    pub version_id: Uuid,
+    pub occurrences: i32,
+    pub kind: String,
+}
+
+/// Checks the references of one check-in before anything is written. A version is given once. At
+/// most [`MAX_VERSION_REFERENCES`] are allowed. Each count is from 1 to
+/// [`MAX_REFERENCE_OCCURRENCES`], and each kind is one of [`VERSION_REFERENCE_KINDS`].
+pub fn validate_version_references(references: &[VersionReference]) -> Result<(), PdmError> {
+    if references.len() > MAX_VERSION_REFERENCES {
+        return Err(PdmError::Validation(format!(
+            "a version can use at most {MAX_VERSION_REFERENCES} versions"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for r in references {
+        if !(1..=MAX_REFERENCE_OCCURRENCES).contains(&r.occurrences) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: occurrences must be from 1 to {MAX_REFERENCE_OCCURRENCES}",
+                r.version_id
+            )));
+        }
+        if !VERSION_REFERENCE_KINDS.contains(&r.kind.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: kind must be model, assembly or drawing",
+                r.version_id
+            )));
+        }
+        if !seen.insert(r.version_id) {
+            return Err(PdmError::Validation(format!(
+                "version {} is referenced twice; give it once with its occurrences",
+                r.version_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// File extensions `solidcraft-cli convert` reads (lower case): the B-rep CAD formats the PDM's
@@ -575,6 +1013,9 @@ pub struct NestDefaults {
     pub part_unit: Option<String>,
     #[serde(default)]
     pub nest_in_cutouts: Option<bool>,
+    /// Keep router layers (OUTLINE, THROUGH, DEPTH_<mm>) for this org's flat patterns and nests.
+    #[serde(default)]
+    pub router_layers: Option<bool>,
 }
 
 impl DutchmanSettings {
@@ -727,6 +1168,8 @@ pub struct FileLock {
     pub item_id: Uuid,
     pub user_id: Uuid,
     pub workstation: String,
+    /// The optional session id of the holder ("" when the request named none).
+    pub session: String,
     pub base_version_id: Option<Uuid>,
     pub acquired_at: DateTime<Utc>,
     pub lease_expires_at: DateTime<Utc>,
@@ -889,6 +1332,9 @@ pub struct CamProject {
     pub toolpaths: Option<serde_json::Value>,
     pub feeds_speeds: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    /// The CAM client that made the project's programs, and its version.
+    pub generator: Option<String>,
+    pub generator_version: Option<String>,
 }
 
 /// An NC program (G-code). Pins the exact source CAD revision, setup, machine and
@@ -905,12 +1351,27 @@ pub struct NcProgram {
     pub post_processor_id: Option<Uuid>,
     pub post_processor_version: Option<String>,
     pub gcode_sha256: Option<String>,
+    /// The file name for the G-code download. NULL when none was given.
+    pub file_name: Option<String>,
     pub simulation_result: Option<serde_json::Value>,
     pub released: bool,
     pub released_at: Option<DateTime<Utc>>,
     /// TRUE when the source design changed after this NC program was created.
     pub outdated: bool,
     pub created_at: DateTime<Utc>,
+    /// The CAM client that wrote the program. NULL when none was given.
+    pub generator: Option<String>,
+    /// The version of the generator. NULL when none was given.
+    pub generator_version: Option<String>,
+    /// Messages the generator raised for this program. Empty when none.
+    pub warnings: Vec<String>,
+    /// The checks the generator ran on this program: one object with `name`, `passed` and
+    /// `detail` for each. Empty when none.
+    pub checks: serde_json::Value,
+    /// How many checks did not pass. A release needs an acknowledge when this is more than 0.
+    pub failed_checks: i32,
+    /// The user who recorded the program. NULL when none or the user was removed.
+    pub created_by: Option<Uuid>,
 }
 
 /// A production job: machining a released NC program on a machine.
@@ -978,6 +1439,39 @@ pub struct SheetMetalSpec {
 }
 
 // ── Laser nesting (Sparrow integration) ──────────────────────────────────
+
+/// One layer of a nest part's flat pattern and the role the part line gives it
+/// on the nest. A part line's `layer_roles` is a plan over the file's layers:
+/// every layer named there has exactly one role; layers it does not name fall
+/// back to the name-based detection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NestLayerRole {
+    /// The layer name exactly as it appears in the DXF (case is kept).
+    pub layer: String,
+    /// "cut" | "blind" | "mark" | "ignore" ([`Self::ROLE_*`]).
+    pub role: String,
+    /// The blind depth in mm, present for `role == "blind"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_mm: Option<f64>,
+}
+
+impl NestLayerRole {
+    pub const ROLE_CUT: &'static str = "cut";
+    pub const ROLE_BLIND: &'static str = "blind";
+    pub const ROLE_MARK: &'static str = "mark";
+    pub const ROLE_IGNORE: &'static str = "ignore";
+
+    /// Well-formed: a known role, and a blind role with a positive finite depth.
+    pub fn is_valid(&self) -> bool {
+        match self.role.as_str() {
+            Self::ROLE_CUT | Self::ROLE_MARK | Self::ROLE_IGNORE => true,
+            Self::ROLE_BLIND => self
+                .depth_mm
+                .is_some_and(|d| d.is_finite() && d > 0.0),
+            _ => false,
+        }
+    }
+}
 
 /// An immutable, revision-bound flat-pattern DXF: the exact CAD version,
 /// generator and units a DXF was produced from.
@@ -1089,6 +1583,9 @@ pub struct LaserNestPart {
     pub quantity: i32,
     pub layer_cut: String,
     pub layers_mark: sqlx::types::Json<Vec<String>>,
+    /// The part line's layer-role plan; `None` for runs created without one
+    /// (auto detection or the legacy `layer_cut` / `layers_mark`).
+    pub layer_roles: Option<sqlx::types::Json<Vec<NestLayerRole>>>,
     pub unit: String,
     /// This line uses a mirror of the original geometry.
     pub mirror: bool,
@@ -1175,6 +1672,9 @@ pub struct Job {
     pub progress: Option<i16>,
     /// Short stage shown beside the progress bar ("Solving layout").
     pub progress_note: String,
+    /// Set while a running job's end request waits for the worker to kill its
+    /// work; cleared when the job settles to `cancelled`.
+    pub cancel_requested: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1339,15 +1839,97 @@ pub fn validate_checkin(base_seq: Option<i32>, head_seq: Option<i32>) -> Result<
             if b == h {
                 Ok(())
             } else {
-                Err(PdmError::Conflict(format!(
-                    "stale base version {b}, current head is {h}"
-                )))
+                Err(PdmError::conflict_because(
+                    "stale_base",
+                    format!("stale base version {b}, current head is {h}"),
+                ))
             }
         }
-        (None, Some(h)) => Err(PdmError::Conflict(format!(
-            "no base version supplied but head is {h}"
-        ))),
+        (None, Some(h)) => Err(PdmError::conflict_because(
+            "stale_base",
+            format!("no base version supplied but head is {h}"),
+        )),
         (Some(_), None) => Ok(()),
+    }
+}
+
+/// The longest workstation or session id a lease keeps, in characters.
+pub const LEASE_TEXT_MAX: usize = 200;
+
+/// A workstation or session id as a lease keeps it: trimmed, at most [`LEASE_TEXT_MAX`]
+/// characters, and no control characters. A missing id is the empty string.
+pub fn lease_text(value: Option<&str>, what: &str) -> Result<String, PdmError> {
+    let text = value.unwrap_or("").trim();
+    if text.chars().count() > LEASE_TEXT_MAX {
+        return Err(PdmError::Validation(format!(
+            "{what} is longer than {LEASE_TEXT_MAX} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PdmError::Validation(format!("{what} has a control character")));
+    }
+    Ok(text.to_string())
+}
+
+/// Whether a live lease belongs to this holder. The holder is the user, the workstation and the
+/// session. The same user on another workstation or session is another holder.
+pub fn lease_holder_matches(lock: &FileLock, user_id: Uuid, workstation: &str, session: &str) -> bool {
+    lock.user_id == user_id && lock.workstation == workstation && lock.session == session
+}
+
+/// Whether a check-in may use a live lease. A request that names a workstation must come from the
+/// holder. A request with no workstation (an old client) checks the user only.
+pub fn checkin_allowed(
+    lock: &FileLock,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+) -> bool {
+    match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    }
+}
+
+/// What undoing a check-out does, given the live lease on the item (if any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoCheckout {
+    /// No live lease: nothing to release, and that is not an error.
+    NothingHeld,
+    /// The holder releases its own lease.
+    Release,
+    /// The same user releases a lease from another workstation or session, or an admin releases
+    /// anyone's lease. Only with `force`.
+    ReleaseForced,
+    /// Someone else holds the lease, and the request does not force.
+    Refuse,
+}
+
+/// The rule for undoing a check-out. A request with a workstation releases from its own holder.
+/// A request with no workstation releases when the lease is the caller's, as before. With `force`,
+/// the same user may release from another workstation (a lost PC), and an admin may release anyone's
+/// lease.
+pub fn undo_checkout_decision(
+    lock: Option<&FileLock>,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+    force: bool,
+    is_admin: bool,
+) -> UndoCheckout {
+    let Some(lock) = lock else {
+        return UndoCheckout::NothingHeld;
+    };
+    let holder = match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    };
+    if holder {
+        UndoCheckout::Release
+    } else if force && (lock.user_id == user_id || is_admin) {
+        UndoCheckout::ReleaseForced
+    } else {
+        UndoCheckout::Refuse
     }
 }
 
@@ -1639,7 +2221,7 @@ mod tests {
     fn checkin_stale_base() {
         assert!(matches!(
             validate_checkin(Some(1), Some(2)),
-            Err(PdmError::Conflict(ref msg)) if msg.contains("stale")
+            Err(PdmError::ConflictBecause { reason: "stale_base", ref message }) if message.contains("stale")
         ));
     }
 
@@ -1647,7 +2229,7 @@ mod tests {
     fn checkin_no_base_with_head() {
         assert!(matches!(
             validate_checkin(None, Some(3)),
-            Err(PdmError::Conflict(_))
+            Err(PdmError::ConflictBecause { reason: "stale_base", .. })
         ));
     }
 
@@ -1659,6 +2241,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             workstation: String::new(),
+            session: String::new(),
             base_version_id: None,
             acquired_at: now,
             lease_expires_at: now + chrono::Duration::hours(1),
@@ -1670,6 +2253,69 @@ mod tests {
             ..active.clone()
         };
         assert!(lock_expired(&expired, &now));
+    }
+
+    fn lease_for(user: Uuid, workstation: &str, session: &str) -> FileLock {
+        let now = Utc::now();
+        FileLock {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            user_id: user,
+            workstation: workstation.into(),
+            session: session.into(),
+            base_version_id: None,
+            acquired_at: now,
+            lease_expires_at: now + chrono::Duration::hours(1),
+        }
+    }
+
+    #[test]
+    fn lease_holder_is_user_workstation_and_session() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        assert!(lease_holder_matches(&lock, ana, "WS-A", "s1"));
+        assert!(!lease_holder_matches(&lock, ana, "WS-B", "s1"), "other workstation");
+        assert!(!lease_holder_matches(&lock, ana, "WS-A", "s2"), "other session");
+        assert!(!lease_holder_matches(&lock, bob, "WS-A", "s1"), "other user");
+        // Check-in: a named workstation must match, a missing one checks the user only.
+        assert!(checkin_allowed(&lock, ana, Some("WS-A"), "s1"));
+        assert!(!checkin_allowed(&lock, ana, Some("WS-B"), "s1"));
+        assert!(checkin_allowed(&lock, ana, None, ""));
+        assert!(!checkin_allowed(&lock, bob, None, ""));
+    }
+
+    #[test]
+    fn undo_decision_follows_the_holder_force_and_admin() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        let undo = |user, ws: Option<&str>, session: &str, force, admin| {
+            undo_checkout_decision(Some(&lock), user, ws, session, force, admin)
+        };
+        assert_eq!(undo(ana, Some("WS-A"), "s1", false, false), UndoCheckout::Release, "same holder");
+        assert_eq!(undo(ana, Some("WS-B"), "", false, false), UndoCheckout::Refuse, "same user, other workstation");
+        assert_eq!(undo(ana, Some("WS-A"), "s2", false, false), UndoCheckout::Refuse, "other session");
+        assert_eq!(undo(bob, Some("WS-A"), "s1", false, false), UndoCheckout::Refuse, "other user");
+        assert_eq!(undo(ana, Some("WS-B"), "", true, false), UndoCheckout::ReleaseForced, "same user with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", true, true), UndoCheckout::ReleaseForced, "admin with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", false, true), UndoCheckout::Refuse, "admin without force");
+        assert_eq!(undo(ana, None, "", false, false), UndoCheckout::Release, "no workstation, same user");
+        assert_eq!(undo(bob, None, "", false, false), UndoCheckout::Refuse, "no workstation, other user");
+        assert_eq!(
+            undo_checkout_decision(None, ana, Some("WS-A"), "", true, true),
+            UndoCheckout::NothingHeld,
+            "no live lease"
+        );
+    }
+
+    #[test]
+    fn lease_text_trims_and_refuses_long_or_control_text() {
+        assert_eq!(lease_text(None, "workstation").ok().as_deref(), Some(""));
+        assert_eq!(lease_text(Some("  PC-1 "), "workstation").ok().as_deref(), Some("PC-1"));
+        assert!(lease_text(Some(&"x".repeat(201)), "workstation").is_err());
+        assert!(lease_text(Some(&"x".repeat(200)), "workstation").is_ok());
+        assert!(lease_text(Some("PC\u{7}1"), "workstation").is_err());
     }
 
     #[test]
@@ -1774,5 +2420,168 @@ mod tests {
     #[test]
     fn external_id_limit_is_twenty() {
         assert_eq!(MAX_EXTERNAL_IDS_PER_PROJECT, 20);
+    }
+}
+
+#[cfg(test)]
+mod password_rule_tests {
+    use super::*;
+
+    fn rules(min_chars: usize, refuse_common: bool) -> PasswordRules {
+        PasswordRules {
+            min_chars,
+            refuse_common,
+        }
+    }
+
+    /// The refusal text, or "accepted" when the password passes.
+    fn refusal(password: &str, rules: &PasswordRules, email: &str) -> String {
+        password_problem(password, rules, email).unwrap_or_else(|| "accepted".to_string())
+    }
+
+    #[test]
+    fn the_default_length_is_four_characters() {
+        let r = PasswordRules::default();
+        assert_eq!(r.min_chars, 4);
+        assert!(!r.refuse_common);
+        let short = refusal("abc", &r, "a@x.test");
+        assert!(short.contains("at least 4"), "{short}");
+        assert_eq!(password_problem("abcd", &r, "a@x.test"), None);
+    }
+
+    #[test]
+    fn the_length_counts_characters_not_bytes() {
+        let r = PasswordRules::default();
+        assert_eq!(password_problem("ÄÖÜä", &r, "a@x.test"), None, "4 characters, 8 bytes");
+        let three = refusal("ÄÖÜ", &r, "a@x.test");
+        assert!(three.contains("at least 4"), "{three}");
+    }
+
+    #[test]
+    fn a_longer_minimum_refuses_shorter_passwords() {
+        let r = rules(8, false);
+        assert_eq!(password_problem("correct horse", &r, "a@x.test"), None);
+        let seven = refusal("ÄÖÜäöüß", &r, "a@x.test");
+        assert!(seven.contains("at least 8"), "{seven}");
+        assert_eq!(password_problem("ÄÖÜäöüßé", &r, "a@x.test"), None, "8 characters");
+    }
+
+    #[test]
+    fn a_password_over_1024_characters_is_refused_under_any_rules() {
+        let long = "x".repeat(1025);
+        for r in [rules(4, false), rules(4, true)] {
+            let msg = refusal(&long, &r, "a@x.test");
+            assert!(msg.contains("longer"), "{msg}");
+        }
+        assert_eq!(password_problem(&"x".repeat(1024), &rules(4, false), "a@x.test"), None);
+    }
+
+    #[test]
+    fn common_passwords_are_refused_only_when_refusing_common() {
+        let on = rules(4, true);
+        let off = rules(4, false);
+        assert!(refusal("Password123", &on, "a@x.test").contains("most common"));
+        assert_eq!(password_problem("Password123", &off, "a@x.test"), None);
+    }
+
+    #[test]
+    fn the_email_and_its_name_part_are_refused_only_when_refusing_common() {
+        let on = rules(4, true);
+        let off = rules(4, false);
+        let full = refusal("Floor@Scratch.test", &on, "floor@scratch.test");
+        assert!(full.contains("email"), "{full}");
+        let name = refusal("floorman", &on, "floorman@x.test");
+        assert!(name.contains("email"), "{name}");
+        assert_eq!(password_problem("floorman", &off, "floorman@x.test"), None);
+        assert_eq!(password_problem("Floor@Scratch.test", &off, "floor@scratch.test"), None);
+    }
+
+    #[test]
+    fn env_values_are_read_with_defaults_and_warnings() {
+        let read = |vars: &[(&str, &str)]| {
+            PasswordSettings::from_vars(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+        };
+        let (none, warn) = read(&[]);
+        assert_eq!(none.rules, PasswordRules::default());
+        assert!(!none.ends_sessions);
+        assert_eq!(warn, None, "a missing value gives no warning");
+
+        let (good, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", " 12 ")]);
+        assert_eq!(good.rules.min_chars, 12);
+        assert_eq!(warn, None);
+
+        let (top, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", "1024")]);
+        assert_eq!(top.rules.min_chars, 1024);
+        assert_eq!(warn, None);
+
+        for bad in ["abc", "", "3", "1025", "-8", "8.5"] {
+            let (s, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", bad)]);
+            assert_eq!(s.rules.min_chars, 4, "{bad}");
+            assert!(warn.is_some(), "{bad} gives a warning");
+        }
+
+        let (flags, warn) = read(&[
+            ("PDM_PASSWORD_REFUSE_COMMON", "true"),
+            ("PDM_PASSWORD_ENDS_SESSIONS", "1"),
+        ]);
+        assert!(flags.rules.refuse_common);
+        assert!(flags.ends_sessions);
+        assert_eq!(warn, None);
+        let (off, _) = read(&[("PDM_PASSWORD_REFUSE_COMMON", "yes"), ("PDM_PASSWORD_ENDS_SESSIONS", "0")]);
+        assert!(!off.rules.refuse_common, "only 1 or true turns a flag on");
+        assert!(!off.ends_sessions);
+        let (upper, _) = read(&[("PDM_PASSWORD_REFUSE_COMMON", " TRUE "), ("PDM_PASSWORD_ENDS_SESSIONS", "True")]);
+        assert!(upper.rules.refuse_common, "true in any case turns a flag on");
+        assert!(upper.ends_sessions);
+    }
+}
+
+#[cfg(test)]
+mod version_reference_tests {
+    use super::*;
+
+    fn reference(version_id: Uuid, occurrences: i32, kind: &str) -> VersionReference {
+        VersionReference { version_id, occurrences, kind: kind.to_string() }
+    }
+
+    #[test]
+    fn a_list_of_distinct_versions_with_counts_and_kinds_passes() {
+        let refs = vec![
+            reference(Uuid::new_v4(), 2, "model"),
+            reference(Uuid::new_v4(), 1, "drawing"),
+            reference(Uuid::new_v4(), MAX_REFERENCE_OCCURRENCES, "assembly"),
+        ];
+        assert!(validate_version_references(&refs).is_ok());
+        assert!(validate_version_references(&[]).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_version_is_refused() {
+        let id = Uuid::new_v4();
+        let refs = vec![reference(id, 1, "model"), reference(id, 2, "model")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_count_outside_one_to_a_million_is_refused() {
+        let id = Uuid::new_v4();
+        for n in [0, -1, MAX_REFERENCE_OCCURRENCES + 1] {
+            let refs = vec![reference(id, n, "model")];
+            assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let refs = vec![reference(Uuid::new_v4(), 1, "sketch")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn more_than_five_thousand_references_are_refused() {
+        let refs: Vec<VersionReference> =
+            (0..=MAX_VERSION_REFERENCES).map(|_| reference(Uuid::new_v4(), 1, "model")).collect();
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+        assert!(validate_version_references(&refs[..MAX_VERSION_REFERENCES]).is_ok());
     }
 }

@@ -13,6 +13,7 @@ use tokio::process::Command;
 use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
+use crate::oidc_routes;
 use crate::state::AppState;
 
 // ── Request body types ──────────────────────────────────────────────────
@@ -63,7 +64,21 @@ pub struct PartNumberPrefixReq {
 
 #[derive(Deserialize)]
 pub struct CheckoutReq {
+    /// The workstation that takes the lease. A missing one is the empty string.
     pub workstation: Option<String>,
+    /// An optional session id. Two sessions of one user on one workstation are two holders.
+    pub session: Option<String>,
+}
+
+/// DELETE /items/{item_id}/checkout?workstation=..&session=..&force=true
+#[derive(Deserialize)]
+pub struct UndoCheckoutQuery {
+    pub workstation: Option<String>,
+    pub session: Option<String>,
+    /// Release a lease held on another workstation or session: the same user's lease from any
+    /// workstation, or anyone's lease for an admin.
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +92,37 @@ pub struct CheckinReq {
     /// Default `false`: the save is a new revision of the current version.
     #[serde(default)]
     pub new_version: Option<bool>,
+    /// The workstation that holds the lease. A request that names one must come from the holder.
+    /// A request with none checks the user only, as older clients expect.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The session id of the holder (see `CheckoutReq`).
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Keep the lease after the check-in, renewed, with the new version as its base.
+    #[serde(default)]
+    pub keep_lease: Option<bool>,
+    /// The versions this version uses. Each one must be an existing version of the organization.
+    #[serde(default)]
+    pub references: Option<Vec<ReferenceReq>>,
+}
+
+/// One version that a check-in uses (`references`).
+#[derive(Deserialize)]
+pub struct ReferenceReq {
+    pub version_id: Uuid,
+    /// How many times the version is used. Default 1, at most 1000000.
+    pub occurrences: Option<i32>,
+    /// `model` (the default), `assembly` or `drawing`.
+    pub kind: Option<String>,
+}
+
+/// The `offset` and `limit` of a reference list. `offset` defaults to 0, and `limit` to 100 and
+/// is at most 1000.
+#[derive(Deserialize)]
+pub struct ReferencePageQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +402,40 @@ pub async fn version(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(info)
 }
 
+/// The API version that `GET /capabilities` reports. Raise it only for a change that breaks
+/// existing clients. A new feature does not raise it. It adds a name to `features` instead.
+pub const API_VERSION: u32 = 1;
+
+/// The optional features this server has now, sorted and without duplicates. `company_sign_in`
+/// is listed only when company sign-in (OIDC) is configured.
+pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
+    let mut features = vec![
+        "device_sign_in",
+        "events_stream",
+        "item_paths",
+        "laser_nests",
+        "lease_holders",
+        "nc_programs",
+        "version_references",
+    ];
+    if company_sign_in {
+        features.push("company_sign_in");
+    }
+    features.sort_unstable();
+    features
+}
+
+/// GET /capabilities: the API version and the optional features of this server (public, no
+/// auth). A client reads `features` to find out which features are there now, and keeps its old
+/// behavior for a feature that is missing.
+pub async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "api": API_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": capability_features(state.oidc.is_some()),
+    }))
+}
+
 /// GET /system-info — what the web UI "System" panel shows. Every signed-in user gets the
 /// PDM build, whether the SolidCraft CAD CLI is there and its version, the GPU policy and their
 /// own organization's counts. Host admins also get what describes the whole server: the
@@ -526,14 +606,28 @@ pub async fn system_info(
 }
 
 /// GET /me
-pub async fn me(Extension(authed): Extension<Authed>) -> Result<Json<serde_json::Value>, AppError> {
+pub async fn me(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
     let user = authed.user.clone();
+    // "staff" or "outside". Null for a token with no user.
+    let kind = user.as_ref().map(|_| if authed.outside { "outside" } else { "staff" });
     let host_admin = user.as_ref().is_some_and(is_host_admin);
+    // How the account signs in: "password" or "sso"; null for a token with no user.
+    let sign_in = match user.as_ref() {
+        Some(u) => Some(pdm_db::get_user_sign_in(&state.pool, u.id).await?.unwrap_or_else(|| "password".into())),
+        None => None,
+    };
     Ok(serde_json::json!({
         "org_id": authed.org_id,
         "user": user,
+        "kind": kind,
+        "sign_in": sign_in,
         "host_admin": host_admin,
-        "scopes": authed.scopes
+        "scopes": authed.scopes,
+        "password_min_length": state.auth.password.rules.min_chars,
+        "hard_delete_role": state.hard_delete_role
     })
     .into())
 }
@@ -576,18 +670,45 @@ pub async fn change_own_password(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_user(&authed)?.clone();
     let org = require_org(&authed);
+    // An account on the company sign-in has no password to change.
+    if pdm_db::get_user_sign_in(&state.pool, user.id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
+    // Wrong guesses at the current password use the account's slot, as a sign-in does (see `security`).
+    let key = pdm_db::sign_in_key(&user.email, Some(org));
+    crate::security::take_slot(&state, &key).await?;
     let stored = match &user.password_hash {
         Some(h) if !h.is_empty() => h,
         _ => return Err(AppError(PdmError::BadCredentials)),
     };
+    // A current password over the limit is wrong, and is not hashed (as in a sign-in).
+    if body.current.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadCredentials));
+    }
     if !pdm_db::verify_password(&body.current, stored)? {
         return Err(AppError(PdmError::BadCredentials));
     }
-    if body.new.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
+    // The current password is right, so the count starts again now. A refused new password
+    // below then leaves no count behind.
+    pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &user.email).await?;
+    if body.new.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.new, &state.auth.password.rules, &user.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.new)?;
-    pdm_db::set_user_password(&state.pool, user.id, &hash).await?;
+    if !pdm_db::set_user_password(&state.pool, user.id, &hash).await? {
+        return Err(sso_account_refusal());
+    }
+    // A new password voids the links sent before it.
+    pdm_db::void_password_links(&state.pool, user.id).await?;
+    // The caller's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user.id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -596,10 +717,10 @@ pub async fn change_own_password(
         "user.password_changed",
         "user",
         Some(user.id),
-        None,
+        web_sessions_ended.map(|n| serde_json::json!({ "web_sessions_ended": n })),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
 }
 
 // ── Settings: part-number prefixes ─────────────────────────────────────
@@ -712,6 +833,7 @@ pub async fn get_gpu_policy(
 
 #[derive(Deserialize)]
 pub struct MailSettingsReq {
+    pub mode: Option<String>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub username: Option<String>,
@@ -719,6 +841,13 @@ pub struct MailSettingsReq {
     pub from: Option<String>,
     pub tls: Option<String>,
     pub login_url: Option<String>,
+    pub jmap_session_url: Option<String>,
+    pub jmap_token: Option<String>,
+    pub jmap_auth: Option<String>,
+    pub oauth_issuer: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_client_secret: Option<String>,
+    pub oauth_scopes: Option<String>,
 }
 
 /// GET /settings/mail — org SMTP settings (password never returned).
@@ -728,11 +857,11 @@ pub async fn get_mail_settings(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
-    let raw = pdm_db::get_mail_settings(&state.pool, org).await?;
-    Ok(crate::mail::MailSettings::from_json(&raw).public().into())
+    Ok(crate::mail_oauth_routes::settings_view(&state, org).await?.into())
 }
 
-/// PUT /settings/mail — save org SMTP settings (admin). Empty password keeps the current one.
+/// PUT /settings/mail — save org mail settings (admin). An empty password or JMAP token keeps the
+/// current one. The token is write-only: the answer reports only whether it is set.
 pub async fn put_mail_settings(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -742,40 +871,89 @@ pub async fn put_mail_settings(
     let org = require_org(&authed);
     let current =
         crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let was_signed_in = current.uses_oauth();
+    let mode = body.mode.map(|m| m.trim().to_string()).unwrap_or(current.mode);
+    if !crate::mail::MODES.contains(&mode.as_str()) {
+        return Err(AppError(PdmError::BadRequest(
+            "mode must be smtp, gmail_api, gmail_signed_in or jmap".into(),
+        )));
+    }
+    let jmap_auth = body.jmap_auth.map(|a| a.trim().to_string()).unwrap_or(current.jmap_auth);
+    if !matches!(jmap_auth.as_str(), "token" | "oidc") {
+        return Err(AppError(PdmError::BadRequest(
+            "jmap_auth must be token or oidc".into(),
+        )));
+    }
+    let jmap_session_url = body
+        .jmap_session_url
+        .map(|u| u.trim().to_string())
+        .unwrap_or(current.jmap_session_url);
+    if mode == "jmap" || !jmap_session_url.is_empty() {
+        crate::mail::check_https_url(
+            &jmap_session_url,
+            "the JMAP session address",
+            crate::mail::MailEnv::from_env().allow_http,
+        )
+            .map_err(AppError)?;
+    }
     let tls = body.tls.unwrap_or(current.tls);
     if !matches!(tls.as_str(), "starttls" | "tls" | "none") {
         return Err(AppError(PdmError::BadRequest(
             "tls must be starttls, tls or none".into(),
         )));
     }
-    let password = match body.password.as_deref().map(str::trim) {
-        Some("") | None => current.password,
-        Some(p) => p.to_string(),
-    };
+    // A new secret needs a ready key (409 otherwise). A blank one keeps the stored value.
+    let (password, password_sealed) = crate::mail::secret_for_save(
+        &state.settings_key,
+        crate::secrets::Purpose::MailPassword,
+        org,
+        body.password.as_deref(),
+        &current.password,
+        &current.password_sealed,
+        state.settings_key_required,
+    )?;
+    let (jmap_token, jmap_token_sealed) = crate::mail::secret_for_save(
+        &state.settings_key,
+        crate::secrets::Purpose::MailJmapToken,
+        org,
+        body.jmap_token.as_deref(),
+        &current.jmap_token,
+        &current.jmap_token_sealed,
+        state.settings_key_required,
+    )?;
+    let oauth_client_secret_sealed = crate::mail::oauth_client_secret_for_save(
+        &state.settings_key,
+        org,
+        body.oauth_client_secret.as_deref(),
+        &current.oauth_client_secret_sealed,
+    )?;
     let saved = crate::mail::MailSettings {
+        mode,
         host: body.host.unwrap_or(current.host),
         port: body.port.unwrap_or(current.port),
         username: body.username.unwrap_or(current.username),
         password,
+        password_sealed,
         from: body.from.unwrap_or(current.from),
         tls,
         login_url: body.login_url.unwrap_or(current.login_url),
+        jmap_session_url,
+        jmap_token,
+        jmap_token_sealed,
+        jmap_auth,
+        oauth_issuer: body.oauth_issuer.map(|i| i.trim().to_string()).unwrap_or(current.oauth_issuer),
+        oauth_client_id: body.oauth_client_id.map(|c| c.trim().to_string()).unwrap_or(current.oauth_client_id),
+        oauth_client_secret_sealed,
+        oauth_scopes: body.oauth_scopes.map(|s| s.trim().to_string()).unwrap_or(current.oauth_scopes),
+        oauth_access_token: String::new(),
     };
-    pdm_db::set_mail_settings(
-        &state.pool,
-        org,
-        &serde_json::json!({
-            "host": saved.host,
-            "port": saved.port,
-            "username": saved.username,
-            "password": saved.password,
-            "from": saved.from,
-            "tls": saved.tls,
-            "login_url": saved.login_url,
-        }),
-    )
-    .await?;
-    Ok(saved.public().into())
+    pdm_db::set_mail_settings(&state.pool, org, &saved.to_stored_json()).await?;
+    // A mode that no longer signs in drops its mailbox connection in the same request, so the
+    // answer shows the mailbox as not connected.
+    if was_signed_in && !saved.uses_oauth() {
+        pdm_db::delete_mail_oauth_connection(&state.pool, org).await?;
+    }
+    Ok(crate::mail_oauth_routes::settings_view(&state, org).await?.into())
 }
 
 /// POST /settings/mail/test — send a test message to the signed-in admin.
@@ -785,8 +963,8 @@ pub async fn test_mail_settings(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let admin = require_admin(&authed)?;
     let org = require_org(&authed);
-    let mail =
-        crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let settings = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let mail = crate::mail_oauth_routes::sendable(&state, org, &settings).await?;
     crate::mail::send_mail(
         &mail,
         &admin.email,
@@ -1926,9 +2104,9 @@ pub async fn get_folder_sync(
     let settings = crate::onshape::OnshapeSettings::from_json(
         &pdm_db::get_onshape_settings(&state.pool, org).await?,
     );
-    let row: Option<(String, String, String, serde_json::Value)> = sqlx::query_as("SELECT folder_id, folder_name, status, result FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
+    let row: Option<(String, String, String, bool, serde_json::Value)> = sqlx::query_as("SELECT folder_id, folder_name, status, cancel_requested, result FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
         .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
-    Ok(serde_json::json!({"enabled": settings.folder_sync_enabled, "link": row.map(|(folder_id,folder_name,status,result)| serde_json::json!({"folder_id":folder_id,"folder_name":folder_name,"status":status,"result":result}))}).into())
+    Ok(serde_json::json!({"enabled": settings.folder_sync_enabled, "link": row.map(|(folder_id,folder_name,status,cancel_requested,result)| serde_json::json!({"folder_id":folder_id,"folder_name":folder_name,"status":status,"cancel_requested":cancel_requested,"result":result}))}).into())
 }
 
 pub async fn put_folder_sync(
@@ -1952,7 +2130,7 @@ pub async fn put_folder_sync(
     }
     let folder = body.folder_id.trim();
     let name = crate::onshape::folder_name(&settings, folder).await?;
-    let changed = sqlx::query("INSERT INTO onshape_folder_sync(project_id,org_id,folder_id,folder_name) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET folder_id=EXCLUDED.folder_id, folder_name=EXCLUDED.folder_name,status='idle',result='{}'::jsonb,updated_at=now() WHERE onshape_folder_sync.status <> 'running'")
+    let changed = sqlx::query("INSERT INTO onshape_folder_sync(project_id,org_id,folder_id,folder_name) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET folder_id=EXCLUDED.folder_id, folder_name=EXCLUDED.folder_name,status='idle',cancel_requested=false,result='{}'::jsonb,updated_at=now() WHERE onshape_folder_sync.status <> 'running'")
         .bind(project).bind(org).bind(folder).bind(&name).execute(&state.pool).await.map_err(PdmError::Db)?;
     if changed.rows_affected() == 0 {
         return Err(PdmError::BadRequest("Wait for the current sync to finish".into()).into());
@@ -1973,7 +2151,7 @@ pub async fn start_folder_sync(
     if !settings.folder_sync_enabled {
         return Err(PdmError::BadRequest("Onshape folder sync is disabled".into()).into());
     }
-    let folder: Option<String> = sqlx::query_scalar("UPDATE onshape_folder_sync SET status='running',result='{}'::jsonb,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status <> 'running' RETURNING folder_id")
+    let folder: Option<String> = sqlx::query_scalar("UPDATE onshape_folder_sync SET status='running',cancel_requested=false,result='{}'::jsonb,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status <> 'running' RETURNING folder_id")
         .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
     let folder = folder.ok_or_else(|| {
         PdmError::BadRequest("Link a folder first, or wait for the current sync".into())
@@ -1981,13 +2159,41 @@ pub async fn start_folder_sync(
     tokio::spawn(async move {
         let outcome = crate::onshape::sync_folder(&state, org, user, project, &folder).await;
         let (status, result) = match outcome {
-            Ok(v) => ("completed", v),
+            Ok(v) => {
+                // An ended sync stops between documents; what was imported stands.
+                let ended = v.get("ended").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let status: &str = if ended { "cancelled" } else { "completed" };
+                (status, v)
+            }
             Err(e) => ("failed", serde_json::json!({"error":e.to_string()})),
         };
-        if let Err(e) = sqlx::query("UPDATE onshape_folder_sync SET status=$1,result=$2,updated_at=now() WHERE project_id=$3 AND org_id=$4")
+        if let Err(e) = sqlx::query("UPDATE onshape_folder_sync SET status=$1,cancel_requested=false,result=$2,updated_at=now() WHERE project_id=$3 AND org_id=$4")
             .bind(status).bind(result).bind(project).bind(org).execute(&state.pool).await { tracing::error!("Onshape sync status: {e}"); }
     });
     Ok(serde_json::json!({"status":"running"}).into())
+}
+
+/// POST /projects/{project_id}/onshape-folder/sync/end — end a running folder
+/// sync. The sync stops between documents; what is imported so far stands.
+pub async fn end_folder_sync(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let n = sqlx::query("UPDATE onshape_folder_sync SET cancel_requested=true,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status='running' AND cancel_requested=false")
+        .bind(project).bind(org).execute(&state.pool).await.map_err(PdmError::Db)?
+        .rows_affected();
+    if n == 0 {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
+            .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
+        return Err(match status {
+            None => PdmError::NotFound("No Onshape folder is linked".into()).into(),
+            Some(s) => PdmError::Conflict(format!("the sync is {s} — only a running sync can be ended")).into(),
+        });
+    }
+    Ok(serde_json::json!({"status":"ending"}).into())
 }
 
 /// DELETE /projects/{project_id} — hard-delete a project (cascades to items).
@@ -1997,7 +2203,7 @@ pub async fn delete_project(
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let project = pdm_db::delete_project(&state.pool, org, project_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -2022,6 +2228,11 @@ pub async fn update_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    // Only a new name is checked, so a project with an old name that breaks a rule can still be saved.
+    let current = pdm_db::get_project(&state.pool, project_id, org).await?;
+    if current.as_ref().is_none_or(|p| p.name != body.name) {
+        pdm_core::check_name("Project", &body.name)?;
+    }
     let desc = body.description.unwrap_or_default();
     let project = pdm_db::update_project(
         &state.pool,
@@ -2091,6 +2302,7 @@ pub async fn create_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
+    pdm_core::check_name("Project", &body.name)?;
     let desc = body.description.unwrap_or_default();
     let ids = match &body.external_ids {
         Some(map) if !map.is_empty() => normalize_external_ids(map)?,
@@ -2303,6 +2515,65 @@ pub async fn create_item(
 
 // ── Folders ─────────────────────────────────────────────────────────────
 
+/// GET /paths/problems: the projects, folders and items of the caller's organization that have no
+/// name key (see migration 0051), with the reason. Admin only. An admin renames each one.
+pub async fn list_name_problems(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    let rows = pdm_db::list_name_problems(&state.pool, org).await?;
+    let projects: Vec<serde_json::Value> = rows
+        .projects
+        .iter()
+        .map(|p| {
+            let reason = pdm_core::name_problem(&p.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({ "id": p.id, "name": p.name, "reason": reason })
+        })
+        .collect();
+    let folders: Vec<serde_json::Value> = rows
+        .folders
+        .iter()
+        .map(|f| {
+            let reason = pdm_core::name_problem(&f.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({
+                "id": f.id,
+                "name": f.name,
+                "project_id": f.project_id,
+                "parent_id": f.parent_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let items: Vec<serde_json::Value> = rows
+        .items
+        .iter()
+        .map(|i| {
+            let file_name = i.file_name.as_deref().unwrap_or("");
+            let reason = if let Some(problem) = pdm_core::name_problem(file_name) {
+                problem
+            } else if i.folder_beside {
+                "A folder with this name is beside it."
+            } else {
+                CASE_CLASH_REASON
+            };
+            serde_json::json!({
+                "id": i.id,
+                "file_name": i.file_name,
+                "project_id": i.project_id,
+                "folder_id": i.folder_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "projects": projects, "folders": folders, "items": items }).into())
+}
+
+/// The reason for a name with no key that is a good name: another name in the same place differs
+/// only by case.
+const CASE_CLASH_REASON: &str = "Another name in this place differs only by case.";
+
 /// GET /projects/{project_id}/folders
 pub async fn list_folders(
     State(state): State<AppState>,
@@ -2323,6 +2594,7 @@ pub async fn create_folder(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    pdm_core::check_name("Folder", &body.name)?;
     require_project_and_folder(&state, org, project_id, body.parent_id).await?;
     let folder =
         pdm_db::create_folder(&state.pool, org, project_id, body.parent_id, &body.name).await?;
@@ -2349,11 +2621,20 @@ pub async fn get_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
+    Ok(Json(item_answer(&state, org, item_id).await?))
+}
+
+/// The answer of `GET /items/{item_id}`: the item, its path (or null), its file, its lock, its
+/// versions and the head version. `GET /items/by-path` adds to it, so both share this code.
+async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde_json::Value, AppError> {
     let item = pdm_db::get_item_summary(&state.pool, item_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))?;
+    let path = pdm_db::item_path(&state.pool, org, item_id).await?;
     let file = pdm_db::get_file(&state.pool, item_id).await?;
     let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    // The live lease with its holder, or null. Staff of any role see it.
+    let lease = pdm_db::get_lease_holder(&state.pool, item_id).await?.as_ref().map(lease_json);
     let versions = match &file {
         Some(f) => pdm_db::list_version_details(&state.pool, f.id).await?,
         None => vec![],
@@ -2362,12 +2643,13 @@ pub async fn get_item(
 
     Ok(serde_json::json!({
         "item": item,
+        "path": path,
         "file": file,
         "lock": lock,
+        "lease": lease,
         "versions": versions,
         "head_version": head_version,
-    })
-    .into())
+    }))
 }
 
 /// GET /projects/{project_id}/items — paginated, server-side filtered item
@@ -2486,6 +2768,173 @@ pub async fn lookup_items(
     Ok(serde_json::json!({ "items": items }).into())
 }
 
+/// GET /items/by-path?path=Project/folder/file
+#[derive(Deserialize)]
+pub struct ByPathQuery {
+    pub path: String,
+}
+
+/// POST /items/by-path
+#[derive(Deserialize)]
+pub struct AddByPathReq {
+    /// `Project/folder/.../file`. Missing folders are made. The project must exist.
+    pub path: String,
+    /// Without one, the server numbers the item as `POST /projects/{id}/items` does.
+    pub part_number: Option<String>,
+    pub description: Option<String>,
+    pub classification: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+/// GET /items/paths?offset=0&limit=500
+#[derive(Deserialize)]
+pub struct ItemPathsQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// The item's answer for a path: the `GET /items/{id}` answer, with its `path`, plus `head_blob`
+/// (the head version's SHA-256 and size, or null when the item has no version).
+async fn item_with_blob(state: &AppState, org: Uuid, item_id: Uuid) -> Result<Json<serde_json::Value>, AppError> {
+    let mut body = item_answer(state, org, item_id).await?;
+    let head_blob = body["head_version"]
+        .as_object()
+        .map(|v| serde_json::json!({ "sha256": v["sha256"], "size_bytes": v["size_bytes"] }));
+    body["head_blob"] = serde_json::json!(head_blob);
+    Ok(Json(body))
+}
+
+/// GET /items/by-path?path=Project/folder/file: the item at a project path. Names compare without
+/// case, and the answer's `path` has them as stored. 404 `no_project` when no project has the
+/// first name, and 404 `no_item` when a folder or the item is missing.
+pub async fn find_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ByPathQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let parts = pdm_core::split_project_path(&q.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => Err(AppError(PdmError::not_found_because(
+            "no_project",
+            format!("project {:?}", parts.project),
+        ))),
+        Some(r) => match r.item_id {
+            Some(item_id) => item_with_blob(&state, org, item_id).await,
+            None => Err(AppError(PdmError::not_found_because(
+                "no_item",
+                format!("no item at {:?}", q.path),
+            ))),
+        },
+    }
+}
+
+/// POST /items/by-path: a new item at a project path (editor or above). Missing folders are made,
+/// and the item gets no version yet. The path is checked free before a part number is taken, so
+/// a refused add uses no number. The add itself is one transaction (`pdm_db::add_item_at_path`).
+/// The number and the category follow `create_item`.
+pub async fn add_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<AddByPathReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let parts = pdm_core::split_project_path(&body.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => {
+            return Err(AppError(PdmError::not_found_because(
+                "no_project",
+                format!("project {:?}", parts.project),
+            )));
+        }
+        Some(r) if r.item_id.is_some() => {
+            return Err(AppError(PdmError::conflict_because(
+                "path_taken",
+                format!("{} is already in the PDM", body.path),
+            )));
+        }
+        Some(_) => {}
+    }
+
+    let classification = body.classification.unwrap_or_else(|| "BE".to_string());
+    let part_number = match body.part_number {
+        Some(pn) => pn,
+        None => {
+            let prefixes = pdm_db::list_part_number_prefixes(&state.pool, org).await?;
+            let prefix = pdm_core::prefix_for_category(&prefixes, &classification);
+            let seq = pdm_db::next_part_number(&state.pool, org, &prefix).await?;
+            pdm_core::generate_part_number(&prefix, seq)
+        }
+    };
+    let mime = body
+        .mime_type
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let item = pdm_db::add_item_at_path(
+        &state.pool,
+        org,
+        user.id,
+        &body.path,
+        &parts,
+        &part_number,
+        &body.description.unwrap_or_default(),
+        &classification,
+        &mime,
+    )
+    .await?;
+
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.created",
+        "item",
+        Some(item.id),
+        Some(serde_json::json!({ "part_number": item.part_number, "path": body.path })),
+    )
+    .await?;
+
+    item_with_blob(&state, org, item.id).await
+}
+
+/// GET /items/paths?offset=0&limit=500: the items of the caller's organization that have a path,
+/// sorted by path. Each row has the head version (the same object as `head_version` in
+/// `GET /items/{id}`, or null) and the live lease (or null). `limit` is 1 to 2000.
+pub async fn list_item_paths(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ItemPathsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let offset = q.offset.unwrap_or(0).max(0);
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    let (rows, total) = pdm_db::item_paths_page(&state.pool, org, offset, limit).await?;
+    let item_ids: Vec<Uuid> = rows.iter().map(|r| r.item_id).collect();
+    let heads = pdm_db::head_version_details(&state.pool, &item_ids).await?;
+    let leases = pdm_db::path_leases(&state.pool, &item_ids).await?;
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let head = heads.iter().find(|h| h.item_id == row.item_id).map(|h| &h.version);
+            let lock = leases.iter().find(|l| l.item_id == row.item_id).map(|l| {
+                serde_json::json!({
+                    "user_id": l.user_id,
+                    "display_name": l.display_name,
+                    "email": l.email,
+                    "workstation": l.workstation,
+                    "acquired_at": l.acquired_at,
+                    "lease_expires_at": l.lease_expires_at,
+                })
+            });
+            serde_json::json!({ "item_id": row.item_id, "path": row.path, "head": head, "lock": lock })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "items": items, "total": total, "offset": offset, "limit": limit })))
+}
+
 /// PATCH /items/{item_id}/archive — soft-delete (archive) an item.
 pub async fn archive_item(
     State(state): State<AppState>,
@@ -2539,7 +2988,7 @@ pub async fn delete_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let item = pdm_db::delete_item(&state.pool, org, item_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -2557,17 +3006,60 @@ pub async fn delete_item(
 
 // ── Checkout / Checkin ──────────────────────────────────────────────────
 
+/// A live lease as the API shows it: the holder (`user_id`, `display_name`, `email`), `workstation`,
+/// `session`, `acquired_at` and `lease_expires_at`. `GET /items/{id}` sends it as `lease`, and the
+/// `held_elsewhere` refusal sends it as `lock`.
+fn lease_json(h: &pdm_db::LeaseHolder) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": h.user_id,
+        "display_name": h.display_name,
+        "email": h.email,
+        "workstation": h.workstation,
+        "session": h.session,
+        "acquired_at": h.acquired_at,
+        "lease_expires_at": h.lease_expires_at,
+    })
+}
+
+/// The 409 for a live lease held by another holder: `error.reason` is `held_elsewhere`, and `lock`
+/// names the holder (user id, display name, email, workstation, session and times). `lock` is null when the
+/// lease ended meanwhile.
+async fn held_elsewhere(state: &AppState, item_id: Uuid) -> Result<Response, AppError> {
+    let holder = pdm_db::get_lease_holder(&state.pool, item_id).await?;
+    let (message, lock) = match holder {
+        Some(h) => {
+            let who = if h.display_name.is_empty() { h.email.clone() } else { h.display_name.clone() };
+            let message = format!(
+                "item is locked by another user or workstation: checked out by {who} on {}",
+                h.workstation
+            );
+            let lock = lease_json(&h);
+            (message, lock)
+        }
+        None => (
+            "item is locked by another user or workstation".to_string(),
+            serde_json::Value::Null,
+        ),
+    };
+    let body = serde_json::json!({
+        "error": { "code": "conflict", "reason": "held_elsewhere", "message": message },
+        "lock": lock,
+    });
+    Ok((StatusCode::CONFLICT, Json(body)).into_response())
+}
+
 /// POST /items/{item_id}/checkout
 pub async fn checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckoutReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    let workstation = body.workstation.unwrap_or_else(|| "unknown".to_string());
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
 
     // The file record may not exist before the first check-in.
     let file = pdm_db::get_file(&state.pool, item_id).await?;
@@ -2577,15 +3069,19 @@ pub async fn checkout(
     };
     let base_version_id = head.as_ref().map(|v| v.id);
 
-    let lock = pdm_db::acquire_lock(
+    let Some(lock) = pdm_db::acquire_lock(
         &state.pool,
         item_id,
         user.id,
         &workstation,
+        &session,
         base_version_id,
         state.lease_hours,
     )
-    .await?;
+    .await?
+    else {
+        return held_elsewhere(&state, item_id).await;
+    };
 
     pdm_db::record_audit(
         &state.pool,
@@ -2599,23 +3095,55 @@ pub async fn checkout(
     )
     .await?;
 
-    Ok(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "lock": lock,
         "base_version": head,
-    })
-    .into())
+    }))
+    .into_response())
 }
 
-/// DELETE /items/{item_id}/checkout
+/// DELETE /items/{item_id}/checkout?workstation=&session=&force=
+///
+/// The holder releases its lease. `force` lets the same user release a lease from another
+/// workstation or session, and lets an admin release anyone's lease. With no live lease the answer
+/// is `released: false`, so a retry after a lost answer does not fail.
 pub async fn undo_checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    Query(query): Query<UndoCheckoutQuery>,
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_user(&authed)?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    pdm_db::release_lock(&state.pool, item_id, user.id).await?;
+    let workstation = pdm_core::lease_text(query.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(query.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    let decision = pdm_core::undo_checkout_decision(
+        lock.as_ref(),
+        user.id,
+        workstation.as_deref(),
+        &session,
+        query.force.unwrap_or(false),
+        user.role == "admin",
+    );
+    let lock = match decision {
+        pdm_core::UndoCheckout::NothingHeld => {
+            return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+        }
+        pdm_core::UndoCheckout::Refuse => return held_elsewhere(&state, item_id).await,
+        pdm_core::UndoCheckout::Release | pdm_core::UndoCheckout::ReleaseForced => {
+            // The decision read `lock`; the delete uses its row id, so a lease taken meanwhile stays.
+            let Some(lock) = lock else {
+                return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+            };
+            lock
+        }
+    };
+    if !pdm_db::delete_lock(&state.pool, lock.id).await? {
+        return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+    }
 
     pdm_db::record_audit(
         &state.pool,
@@ -2625,11 +3153,16 @@ pub async fn undo_checkout(
         "item.undo_checkout",
         "item",
         Some(item_id),
-        None,
+        Some(serde_json::json!({
+            "holder": lock.user_id,
+            "workstation": lock.workstation,
+            "session": lock.session,
+            "forced": decision == pdm_core::UndoCheckout::ReleaseForced,
+        })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(Json(serde_json::json!({ "ok": true, "released": true })).into_response())
 }
 
 /// POST /items/{item_id}/checkin
@@ -2638,19 +3171,50 @@ pub async fn checkin(
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckinReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
+    // The server stores the file name on the first check-in only, so only that check-in checks it.
+    // An empty file name is allowed. The item then has no path.
+    if let Some(name) = body.filename.as_deref().filter(|n| !n.is_empty())
+        && pdm_db::get_file(&state.pool, item_id).await?.is_none()
+    {
+        pdm_core::check_name("File", name)?;
+    }
+    // The references are checked before anything is written. Each one must be an existing version
+    // of this organization. A new version cannot be one of them, because it does not exist yet.
+    let references: Vec<pdm_core::VersionReference> = body
+        .references
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| pdm_core::VersionReference {
+            version_id: r.version_id,
+            occurrences: r.occurrences.unwrap_or(1),
+            kind: r.kind.unwrap_or_else(|| "model".to_string()),
+        })
+        .collect();
+    pdm_core::validate_version_references(&references)?;
+    let ids: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
+    if !ids.is_empty() {
+        let found = pdm_db::version_ids_in_org(&state.pool, org, &ids).await?;
+        if let Some(missing) = ids.iter().find(|id| !found.contains(id)) {
+            return Err(AppError(PdmError::Validation(format!(
+                "version {missing} is not a version of this organization, or it does not exist"
+            ))));
+        }
+    }
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let keep_lease = body.keep_lease.unwrap_or(false);
 
-    // 1. Verify lock is held by this user (a quick refusal; checked again in step 4)
+    // 1. Verify the lease is held by this holder (a quick refusal; checked again in step 4)
     let lock = pdm_db::get_lock(&state.pool, item_id)
         .await?
-        .ok_or_else(|| AppError(PdmError::Conflict("no active checkout".into())))?;
-    if lock.user_id != user.id {
-        return Err(AppError(PdmError::Conflict(
-            "lock held by another user".into(),
-        )));
+        .ok_or_else(|| AppError(PdmError::conflict_because("not_checked_out", "no active checkout")))?;
+    if !pdm_core::checkin_allowed(&lock, user.id, workstation.as_deref(), &session) {
+        return held_elsewhere(&state, item_id).await;
     }
 
     let filename = body.filename.clone().unwrap_or_default();
@@ -2684,7 +3248,13 @@ pub async fn checkin(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let new_version = body.new_version.unwrap_or(false);
-    let checked_in = pdm_db::checkin_version(
+    let lease = pdm_db::CheckinLease {
+        workstation: workstation.as_deref(),
+        session: &session,
+        keep: keep_lease,
+        lease_hours: state.lease_hours,
+    };
+    let checked_in = match pdm_db::checkin_version(
         &state.pool,
         item_id,
         user.id,
@@ -2695,10 +3265,20 @@ pub async fn checkin(
         &commit_msg,
         &native_format,
         new_version,
+        &lease,
+        &references,
     )
-    .await?;
+    .await?
+    {
+        pdm_db::CheckinResult::Done(checked_in) => *checked_in,
+        pdm_db::CheckinResult::NoActiveCheckout => {
+            return Err(AppError(PdmError::conflict_because("not_checked_out", "no active checkout")));
+        }
+        pdm_db::CheckinResult::HeldElsewhere(_) => return held_elsewhere(&state, item_id).await,
+    };
     let version = checked_in.version;
     let head = checked_in.previous_head;
+    let kept_lock = checked_in.lock;
 
     // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`) and
     //     thumbnail rendering (`solvecraft-cli snapshot`). The jobs are independent
@@ -2748,12 +3328,13 @@ pub async fn checkin(
             "version": version.version,
             "revision": version.revision,
             "commit_message": commit_msg,
-            "sha256": body.sha256
+            "sha256": body.sha256,
+            "kept_lease": keep_lease
         })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "version": version }).into())
+    Ok(Json(serde_json::json!({ "version": version, "lock": kept_lock })).into_response())
 }
 
 // ── Blob upload / download ──────────────────────────────────────────────
@@ -2803,6 +3384,10 @@ pub async fn download_version_blob(
     Path(version_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     owned_version_source(&state, &authed, version_id).await?;
+    version_blob_response(&state, version_id).await
+}
+
+async fn version_blob_response(state: &AppState, version_id: Uuid) -> Result<Response, AppError> {
     let version = pdm_db::get_version(&state.pool, version_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
@@ -3128,6 +3713,51 @@ pub async fn get_job_handler(
     Ok(Json(serde_json::json!({"job":job})))
 }
 
+/// POST /jobs/{id}/cancel — end a queued or running task. A queued task settles
+/// to `cancelled` at once; a running task gets `cancel_requested`, and the
+/// worker kills its process and settles it. Already-finished tasks answer 409.
+pub async fn cancel_job_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let Some(job) = pdm_db::cancel_job(&state.pool, id, org).await? else {
+        let status = pdm_db::get_job(&state.pool, id, org)
+            .await?
+            .map(|j| j.status)
+            .ok_or_else(|| AppError(PdmError::NotFound("job".into())))?;
+        return Err(AppError(PdmError::Conflict(format!(
+            "the task is {status} — only queued or running tasks can be ended"
+        ))));
+    };
+    // A nest that never started settles with its job; a running one is settled
+    // by the worker when it kills the solve.
+    if job.kind == "laser.nest"
+        && job.status == "cancelled"
+        && let Some(nest_id) = job
+            .payload
+            .get("nest_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        let _ = pdm_db::set_laser_nest_status(&state.pool, org, nest_id, "cancelled", None).await;
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "job.cancel_requested",
+        "job",
+        Some(id),
+        Some(serde_json::json!({ "kind": job.kind, "status": job.status })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"job":job})))
+}
+
 /// Render a PNG thumbnail response from a version's recorded thumbnail blob.
 async fn version_thumbnail_response(
     state: &AppState,
@@ -3338,6 +3968,19 @@ pub async fn list_revisions(
     Ok(serde_json::json!({ "revisions": revisions }).into())
 }
 
+/// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
+pub async fn download_revision_blob(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, label)): Path<(Uuid, String)>,
+) -> Result<Response, AppError> {
+    owned_item(&state, require_org(&authed), item_id).await?;
+    let version_id = pdm_db::released_version_id(&state.pool, item_id, &label)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("revision {label}"))))?;
+    version_blob_response(&state, version_id).await
+}
+
 /// GET /items/{item_id}/revisions/next: the label the next release gets when it names none.
 /// That is the one after the latest release (A to Z, then AA), skipping labels in use and labels
 /// that pending approval requests ask for. The portal shows it in the release dialog, so the
@@ -3364,7 +4007,10 @@ pub async fn item_where_used(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     owned_item(&state, org, item_id).await?;
-    let used = pdm_db::where_used(&state.pool, org, item_id).await?;
+    let mut used = pdm_db::where_used(&state.pool, org, item_id).await?;
+    if !sees_unreleased(&authed) {
+        used.nc_programs.retain(|p| p.released);
+    }
     Ok(serde_json::json!({ "where_used": used, "limit": pdm_db::WHERE_USED_LIMIT }).into())
 }
 
@@ -3383,6 +4029,75 @@ pub async fn list_item_versions(
         None => vec![],
     };
     Ok(serde_json::json!({ "versions": versions }).into())
+}
+
+/// The `offset` and `limit` of a reference list, checked.
+fn reference_page(query: &ReferencePageQuery) -> Result<(i64, i64), AppError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100);
+    if offset < 0 {
+        return Err(AppError(PdmError::Validation("offset must be 0 or more".into())));
+    }
+    if !(1..=1000).contains(&limit) {
+        return Err(AppError(PdmError::Validation("limit must be from 1 to 1000".into())));
+    }
+    Ok((offset, limit))
+}
+
+/// 404 for a version that does not exist in `org`, or that belongs to another organization.
+async fn require_version_in_org(state: &AppState, org: Uuid, version_id: Uuid) -> Result<(), AppError> {
+    if pdm_db::version_ids_in_org(&state.pool, org, &[version_id]).await?.is_empty() {
+        return Err(AppError(PdmError::NotFound(format!("version {version_id}"))));
+    }
+    Ok(())
+}
+
+/// GET /versions/{version_id}/references?offset=&limit=: the versions this version uses, each
+/// with its item, its item number, its `seq`, how it is used and how many times. `total` counts
+/// all of them.
+pub async fn get_version_references(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<ReferencePageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = reference_page(&query)?;
+    require_version_in_org(&state, org, version_id).await?;
+    let (references, total) =
+        pdm_db::version_reference_page(&state.pool, org, version_id, true, offset, limit).await?;
+    Ok(serde_json::json!({ "references": references, "total": total }).into())
+}
+
+/// GET /versions/{version_id}/used-by?offset=&limit=: the versions that use this version, in the
+/// shape of `GET /versions/{version_id}/references`.
+pub async fn get_version_used_by(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<ReferencePageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = reference_page(&query)?;
+    require_version_in_org(&state, org, version_id).await?;
+    let (used_by, total) =
+        pdm_db::version_reference_page(&state.pool, org, version_id, false, offset, limit).await?;
+    Ok(serde_json::json!({ "used_by": used_by, "total": total }).into())
+}
+
+/// GET /versions/{version_id}: one version, in the same shape as a row of
+/// `GET /items/{item_id}/versions`. It also gives the workstation that checked it in. 404 for an
+/// unknown version and for another organization's version.
+pub async fn get_version(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let version = pdm_db::get_version_detail(&state.pool, org, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    Ok(serde_json::json!({ "version": version }).into())
 }
 
 // ── Search ──────────────────────────────────────────────────────────────
@@ -3661,43 +4376,118 @@ pub struct LoginReq {
 
 /// POST /auth/login — username/password login; issues a fresh web sign-in token, which ends
 /// after an idle spell or at its lifetime (see `SessionLimits`).
+///
+/// The account's slot is taken before the password is checked, so attempts sent together cannot
+/// all be checked before the first failure counts. An email in two organizations, with no
+/// organization named, gets the answer that it exists in several (upstream's answer). Otherwise an
+/// unknown account, an inactive one and one with no password get the same answer and the same
+/// password-hashing work as a wrong password (see `security`).
 pub async fn login(
     State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
     Json(body): Json<LoginReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    use crate::security::{self, FailureOutcome};
     let bad_credentials = AppError(PdmError::BadCredentials);
-    let mut users = pdm_db::get_users_by_email(&state.pool, &body.username).await?;
-    if users.is_empty() {
+    let ip_key = security::ip_key(&ip);
+    // A username or organization name too long for any account is not looked up. It counts
+    // against the address only.
+    let org_name_too_long = body.org.as_ref().is_some_and(|o| o.len() > security::MAX_ORG_NAME_BYTES);
+    if body.username.len() > security::MAX_USERNAME_BYTES || org_name_too_long {
+        security::check_ip_locked(&state, ip_key.as_deref()).await?;
+        security::note_ip_failure(&state, ip_key.as_deref()).await?;
         return Err(bad_credentials);
     }
-    if let Some(org_name) = &body.org {
-        let org = match pdm_db::get_org_by_name(&state.pool, org_name).await? {
-            Some(o) => o,
-            None => return Err(bad_credentials),
-        };
-        users.retain(|u| u.org_id == org.id);
-        if users.is_empty() {
+    security::check_ip_locked(&state, ip_key.as_deref()).await?;
+    // The key is built from what the request states, so it never shows whether an account exists.
+    let org = match &body.org {
+        Some(org_name) => pdm_db::get_org_by_name(&state.pool, org_name).await?,
+        None => None,
+    };
+    let key = match (&body.org, &org) {
+        (None, _) => pdm_db::sign_in_key(&body.username, None),
+        (Some(_), Some(org)) => pdm_db::sign_in_key(&body.username, Some(org.id)),
+        (Some(org_name), None) => pdm_db::sign_in_key_org_name(&body.username, org_name),
+    };
+    // The account's slot is taken before any lookup or check. Attempts that arrive together take turns.
+    let outcome = security::take_slot(&state, &key).await?;
+    // A password longer than any we check is wrong. It is not looked up or hashed.
+    let too_long = body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some();
+    // The sign-in method comes in the same row as the account. An account on the company sign-in
+    // has no password to check, so it takes the same path as an unknown account (see below).
+    let mut users = if too_long {
+        Vec::new()
+    } else {
+        pdm_db::get_login_candidates(&state.pool, &body.username).await?
+    };
+    if !too_long {
+        match (&body.org, &org) {
+            (None, _) if users.len() > 1 => {
+                // Upstream's answer, kept. It is given before the password is checked, and it
+                // counts against the address.
+                security::note_ip_failure(&state, ip_key.as_deref()).await?;
+                return Err(AppError(PdmError::BadRequest(format!(
+                    "email '{}' exists in {} organizations; pass \"org\" to pick one",
+                    body.username,
+                    users.len()
+                ))));
+            }
+            (None, _) => {}
+            (Some(_), Some(org)) => users.retain(|c| c.user.org_id == org.id),
+            (Some(_), None) => users.clear(),
+        }
+    }
+    let known = users.into_iter().next();
+    let company_sign_in = known.as_ref().is_some_and(|c| c.sign_in == "sso");
+    let usable_hash = known
+        .as_ref()
+        .filter(|c| c.user.active && !company_sign_in)
+        .and_then(|c| c.user.password_hash.as_deref())
+        .filter(|h| !h.is_empty());
+    let verified = if too_long {
+        false
+    } else {
+        match usable_hash {
+            Some(hash) => pdm_db::verify_password(&body.password, hash)?,
+            None => {
+                // The same work as a real check, so the time does not show whether the account exists.
+                let _ = pdm_db::verify_password(&body.password, security::dummy_hash());
+                false
+            }
+        }
+    };
+    let user = match (verified, known) {
+        (true, Some(candidate)) => candidate.user,
+        (_, known) => {
+            security::note_ip_failure(&state, ip_key.as_deref()).await?;
+            let event = match &outcome {
+                FailureOutcome::Counted => None,
+                FailureOutcome::Locked { secs, failures } => Some((
+                    "user.sign_in_locked",
+                    serde_json::json!({ "failures": failures, "wait_secs": secs }),
+                )),
+                FailureOutcome::Held { failures } => {
+                    Some(("user.sign_in_held", serde_json::json!({ "failures": failures })))
+                }
+            };
+            // The audit row is written in the background, so a known account gets the same answer
+            // and the same time as an unknown one. A failed write is logged, not returned.
+            if let (Some(c), Some((action, detail))) = (&known, event) {
+                let u = &c.user;
+                let pool = state.pool.clone();
+                let (org_id, user_id) = (u.org_id, u.id);
+                tokio::spawn(async move {
+                    if let Err(e) = pdm_db::record_audit(&pool, org_id, None, "", action, "user", Some(user_id), Some(detail)).await {
+                        tracing::warn!(error = %e, "sign-in throttle: audit row not written");
+                    }
+                });
+            }
             return Err(bad_credentials);
         }
-    } else if users.len() > 1 {
-        return Err(AppError(PdmError::BadRequest(format!(
-            "email '{}' exists in {} organizations; pass \"org\" to pick one",
-            body.username,
-            users.len()
-        ))));
-    }
-    let user = users.remove(0);
-    if !user.active {
-        return Err(bad_credentials);
-    }
-    let stored_hash = match &user.password_hash {
-        Some(h) if !h.is_empty() => h,
-        _ => return Err(bad_credentials),
     };
-    let verified = pdm_db::verify_password(&body.password, stored_hash)?;
-    if !verified {
-        return Err(bad_credentials);
-    }
+    // Only the key this request used is cleared. The no-organization key may be shared with
+    // another organization's user who has the same email.
+    pdm_db::clear_sign_in_failures(&state.pool, &key).await?;
 
     let token_value = format!("pdm_{}", Uuid::new_v4());
     let token_hash = {
@@ -3707,7 +4497,12 @@ pub async fn login(
         hex::encode(h.finalize())
     };
     // A web sign-in, which ends after an idle spell or at its lifetime (unlike API tokens).
-    let _tok = pdm_db::create_session_token(&state.pool, user.org_id, user.id, &token_hash).await?;
+    // The session is made only while the account can still sign in with its password. A move to the
+    // company sign-in that committed after the check above refuses here, as a wrong password does.
+    if !pdm_db::create_web_session_token_if(&state.pool, user.org_id, user.id, &token_hash, "password").await? {
+        security::note_ip_failure(&state, ip_key.as_deref()).await?;
+        return Err(bad_credentials);
+    }
     let org = pdm_db::get_org_by_id(&state.pool, user.org_id)
         .await?
         .ok_or_else(|| AppError(PdmError::Internal("org not found".into())))?;
@@ -3727,7 +4522,8 @@ pub async fn login(
     Ok(serde_json::json!({
         "token": token_value,
         "user": user,
-        "org": org
+        "org": org,
+        "password_min_length": state.auth.password.rules.min_chars,
     })
     .into())
 }
@@ -3739,6 +4535,247 @@ pub async fn logout(
 ) -> Result<Json<serde_json::Value>, AppError> {
     pdm_db::delete_token(&state.pool, authed.token_id).await?;
     Ok(serde_json::json!({ "ok": true }).into())
+}
+
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// How long a device sign-in request waits for approval.
+const DEVICE_LOGIN_MINUTES: i64 = 10;
+/// Requests allowed to wait at once. This caps the public start route.
+const DEVICE_LOGIN_MAX_PENDING: i64 = 500;
+/// Letters and digits that do not look alike. The user compares the code, so the alphabet leaves out
+/// 0, 1, O, I, U, A, E and Y.
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789";
+
+#[derive(Deserialize)]
+pub struct DeviceStartReq {
+    pub client: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceTokenReq {
+    pub device_code: String,
+}
+
+fn sha256_text(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// The client's own description of itself. An unauthenticated caller sends it, and the portal
+/// shows it. It is one line of printable text, at most 80 characters.
+fn clean_client(raw: Option<&str>) -> String {
+    raw.unwrap_or_default().chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string()
+}
+
+/// A user code in the form `XXXX-XXXX`, from [`USER_CODE_ALPHABET`].
+fn new_user_code() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    let mut code = String::with_capacity(9);
+    for i in 0..8 {
+        if i == 4 {
+            code.push('-');
+        }
+        code.push(char::from(USER_CODE_ALPHABET[rng.random_range(0..USER_CODE_ALPHABET.len())]));
+    }
+    code
+}
+
+fn normal_user_code(code: &str) -> String {
+    code.trim().to_ascii_uppercase()
+}
+
+/// POST /auth/device/start. Public. Starts a sign-in request. The client keeps `device_code` to
+/// itself and shows `user_code`. The user approves the code in the portal at `/?device=<user_code>`.
+/// The request expires in 10 minutes.
+///
+/// Every start counts on the address's own counter ([`crate::security::device_ip_key`]). The
+/// address is refused while it waits after too many failures, as with failed sign-ins. The
+/// global cap on waiting requests still applies.
+pub async fn device_start(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<DeviceStartReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = crate::security::device_ip_key(&ip);
+    crate::security::check_ip_locked(&state, ip_key.as_deref()).await?;
+    crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+    let client = clean_client(body.client.as_deref());
+    let mut secret = [0u8; 32];
+    {
+        use rand::RngCore;
+        rand::rng().fill_bytes(&mut secret);
+    }
+    let device_code = hex::encode(secret);
+    for _ in 0..5 {
+        let user_code = new_user_code();
+        match pdm_db::start_device_login(
+            &state.pool,
+            &sha256_text(&device_code),
+            &user_code,
+            &client,
+            DEVICE_LOGIN_MINUTES,
+            DEVICE_LOGIN_MAX_PENDING,
+        )
+        .await
+        {
+            Ok(()) => {
+                return Ok(Json(serde_json::json!({
+                    "device_code": device_code,
+                    "user_code": user_code,
+                    "expires_in": DEVICE_LOGIN_MINUTES * 60,
+                    "interval": 3,
+                })));
+            }
+            Err(PdmError::Db(e))
+                if e.as_database_error().and_then(|d| d.constraint()) == Some("device_logins_user_code_key") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(AppError(e)),
+        }
+    }
+    Err(AppError(PdmError::Internal("could not pick a free sign-in code".into())))
+}
+
+/// POST /auth/device/token. Public. The client polls with its device code.
+/// 409 `authorization_pending` while the user has not decided. 403 when the user refused. 404
+/// `expired` when the request is unknown, expired or already collected. 200 with the token, once,
+/// after approval.
+pub async fn device_token(
+    State(state): State<AppState>,
+    Json(body): Json<DeviceTokenReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let token_value = format!("pdm_{}", Uuid::new_v4());
+    match pdm_db::collect_device_login(
+        &state.pool,
+        &sha256_text(body.device_code.trim()),
+        &sha256_text(&token_value),
+        state.device_token_days,
+    )
+    .await?
+    {
+        pdm_db::DeviceCollect::Signed { org_id, user, token_id, expires_at } => {
+            pdm_db::record_audit(
+                &state.pool,
+                org_id,
+                Some(user.id),
+                "",
+                "auth.device_sign_in",
+                "token",
+                Some(token_id),
+                None,
+            )
+            .await?;
+            Ok(Json(serde_json::json!({
+                "token": token_value,
+                "expires_at": expires_at,
+                "user": { "id": user.id, "email": user.email, "display_name": user.display_name },
+            })))
+        }
+        pdm_db::DeviceCollect::Pending => Err(AppError(PdmError::conflict_because(
+            "authorization_pending",
+            "Waiting for the code to be approved in the portal.",
+        ))),
+        pdm_db::DeviceCollect::Denied => Err(AppError(PdmError::Forbidden(
+            "The sign-in was refused in the portal.".into(),
+        ))),
+        pdm_db::DeviceCollect::Gone => Err(AppError(PdmError::not_found_because(
+            "expired",
+            "This sign-in request expired or was already used. Start again.",
+        ))),
+    }
+}
+
+/// GET /auth/device/{user_code}. A request that waits for a decision, for the portal's prompt.
+pub async fn device_show(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_user(&authed)?;
+    let waiting = pdm_db::waiting_device_login(&state.pool, &normal_user_code(&user_code))
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::not_found_because("expired", "No sign-in request waits with this code."))
+        })?;
+    Ok(Json(serde_json::json!(waiting)))
+}
+
+/// POST /auth/device/{user_code}/approve. Signs the desktop client in as the caller.
+pub async fn device_approve(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, true).await
+}
+
+/// POST /auth/device/{user_code}/deny. Refuses the desktop client's request.
+pub async fn device_deny(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, false).await
+}
+
+async fn device_decide(
+    state: &AppState,
+    authed: &Authed,
+    user_code: &str,
+    approve: bool,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(authed);
+    let user = require_user(authed)?.clone();
+    let code = normal_user_code(user_code);
+    if !pdm_db::decide_device_login(&state.pool, &code, user.id, approve).await? {
+        return Err(AppError(PdmError::not_found_because(
+            "expired",
+            "No sign-in request waits with this code.",
+        )));
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        if approve { "auth.device_approved" } else { "auth.device_denied" },
+        "device_login",
+        None,
+        Some(serde_json::json!({ "user_code": code })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// GET /me/tokens. The caller's own tokens: names, dates and the token this request used. Never
+/// the token values.
+pub async fn my_tokens(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_user(&authed)?;
+    let tokens = pdm_db::list_own_tokens(&state.pool, user.id).await?;
+    Ok(Json(serde_json::json!({ "tokens": tokens, "current": authed.token_id })))
+}
+
+/// DELETE /me/tokens/{token_id}. Revokes one of the caller's own tokens, for example after a lost
+/// PC.
+pub async fn revoke_my_token(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(token_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_user(&authed)?.clone();
+    if !pdm_db::delete_own_token(&state.pool, user.id, token_id).await? {
+        return Err(AppError(PdmError::NotFound(format!("token {token_id}"))));
+    }
+    pdm_db::record_audit(&state.pool, org, Some(user.id), "", "auth.token_revoked", "token", Some(token_id), None)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 // ── Users / Admin ───────────────────────────────────────────────────────
@@ -3774,6 +4811,26 @@ pub struct CreateUserReq {
     pub display_name: Option<String>,
     pub role: Option<String>,
     pub password: Option<String>,
+    /// "staff" (the default) or "outside".
+    pub kind: Option<String>,
+}
+
+/// The account kind and role for a new user. Staff get the role asked for, or editor. An outside
+/// account always has the viewer role.
+fn kind_and_role(body: &CreateUserReq) -> Result<(&str, &str), AppError> {
+    let kind = body.kind.as_deref().unwrap_or("staff");
+    match kind {
+        "staff" => Ok((kind, body.role.as_deref().unwrap_or("editor"))),
+        "outside" => match body.role.as_deref().unwrap_or("viewer") {
+            "viewer" => Ok((kind, "viewer")),
+            other => Err(AppError(PdmError::Validation(format!(
+                "outside accounts have the viewer role, not '{other}'"
+            )))),
+        },
+        other => Err(AppError(PdmError::Validation(format!(
+            "invalid account kind '{other}'. Use staff or outside."
+        )))),
+    }
 }
 
 /// POST /users — admin creates a user in the current org (optional password).
@@ -3784,24 +4841,37 @@ pub async fn create_user_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let admin = require_role(&authed, "admin")?;
     let org = require_org(&authed);
-    let role = body.role.as_deref().unwrap_or("editor");
+    let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
+    let password_given = body.password.as_deref().is_some_and(|p| !p.is_empty());
+    let sign_in =
+        new_account_sign_in(kind, state.oidc.is_some(), password_given).map_err(|_| sso_no_password_refusal())?;
     let hash = match body.password.as_deref() {
-        Some(pw) if pw.len() < 4 => {
-            return Err(AppError(PdmError::Validation("password too short".into())));
+        // A company sign-in account gets no password hash.
+        _ if sign_in == "sso" => None,
+        Some(pw) if pw.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() => {
+            return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
         }
-        Some(pw) => Some(pdm_db::hash_password(pw)?),
+        Some(pw) => {
+            if let Some(problem) = pdm_core::password_problem(pw, &state.auth.password.rules, &body.email) {
+                return Err(AppError(PdmError::Validation(problem)));
+            }
+            Some(pdm_db::hash_password(pw)?)
+        }
         None => None,
     };
-    let user = pdm_db::create_user(
+    let user = pdm_db::create_user_of_kind(
         &state.pool,
         org,
         &body.email,
         display,
         role,
         hash.as_deref(),
+        kind,
+        sign_in,
     )
     .await?;
+    scim_relink_after_change(&state, org).await;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3810,13 +4880,17 @@ pub async fn create_user_handler(
         "user.created",
         "user",
         Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role })),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind, "sign_in": sign_in })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await?, "kind": kind }).into())
 }
 
-/// POST /users/invite — create a user and email them a temporary password.
+/// The answer when a password link needs the portal address first.
+const PORTAL_ADDRESS_NEEDED: &str = "set the portal address in Settings > Mail first, because the link points to it";
+
+/// POST /users/invite: create a user and mail them a one-time link to choose a password. The user
+/// is made with no password. The link works for `PDM_INVITE_LINK_HOURS`.
 pub async fn invite_user_handler(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -3831,41 +4905,516 @@ pub async fn invite_user_handler(
             "mail server is not configured — set it in Settings".into(),
         )));
     }
-    let role = body.role.as_deref().unwrap_or("editor");
+    // The link needs the portal address. It is checked before the account exists, so a refusal
+    // creates nothing.
+    if mail.portal_link("").is_none() {
+        return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
+    }
+    // The secrets are opened before the account exists, so a refused key creates nothing.
+    let sendable = crate::mail_oauth_routes::sendable(&state, org, &mail).await?;
+    let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
-    let password = crate::mail::random_password();
-    let hash = pdm_db::hash_password(&password)?;
-    let user =
-        pdm_db::create_user(&state.pool, org, &body.email, display, role, Some(&hash)).await?;
-    let org_name = pdm_db::get_org_by_id(&state.pool, org)
+    let org_name = org_name_of(&state, org).await?;
+    // A staff invitation with company sign-in on makes a company sign-in account and mails a notice,
+    // not a password link.
+    let sign_in = new_account_sign_in(kind, state.oidc.is_some(), false).map_err(|_| sso_no_password_refusal())?;
+    let user = pdm_db::create_user_of_kind(&state.pool, org, &body.email, display, role, None, kind, sign_in).await?;
+    scim_relink_after_change(&state, org).await;
+    if sign_in == "sso" {
+        let sent = mail_sso_notice(&state, &mail, &sendable, &user).await;
+        record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
+        return match sent {
+            Ok(()) => Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true }).into()),
+            // The account exists already. The notice is the only mail, so the answer names the sign-in.
+            Err(AppError(e)) => Err(AppError(PdmError::Internal(format!(
+                "user created but the notice email failed: {e}. Fix mail in Settings. They can sign in with the company sign-in at the portal address."
+            )))),
+        };
+    }
+    // Making the link is not a mail step: a failure here keeps its own error.
+    let (expires, link) = match new_password_link(&state, &mail, &user, "invite", Some(admin.id)).await {
+        Ok(made) => made,
+        Err(e) => {
+            record_invite(&state, org, admin.id, &user, role, kind, false).await?;
+            return Err(e);
+        }
+    };
+    let (subject, text) = link_mail(&org_name, &user, "invite", expires, &link);
+    let sent = crate::mail::send_mail(&sendable, &user.email, &subject, &text).await;
+    record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
+    match sent {
+        Ok(()) => Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true, "link_expires_at": expires }).into()),
+        // Only the mail failed. The account exists already, so the answer says so and names the next step.
+        Err(e) => Err(AppError(PdmError::Internal(format!(
+            "user created but the invite email failed: {e}. Fix mail in Settings, then send a new link from Administration."
+        )))),
+    }
+}
+
+/// Mails a company sign-in account the notice that replaces a password link. The notice holds no
+/// link and no password. `sendable` is resolved by the caller, as for links.
+async fn mail_sso_notice(
+    state: &AppState,
+    mail: &crate::mail::MailSettings,
+    sendable: &crate::mail::SendableMail,
+    user: &pdm_core::User,
+) -> Result<(), AppError> {
+    let portal = mail
+        .portal_link("")
+        .map(|l| l.trim_end_matches('#').to_string())
+        .unwrap_or_default();
+    let button = state
+        .oidc
+        .as_ref()
+        .map_or_else(|| crate::oidc_config::DEFAULT_BUTTON.to_owned(), |s| s.config.button.clone());
+    let name = match user.display_name.trim() {
+        "" => user.email.as_str(),
+        name => name,
+    };
+    let text = crate::mail::sso_invite_body(name, &portal, &button);
+    crate::mail::send_mail(sendable, &user.email, "Your PDM account", &text).await?;
+    Ok(())
+}
+
+/// The refusal for an account on the company sign-in that is given a password.
+pub(crate) fn sso_account_refusal() -> AppError {
+    AppError(PdmError::conflict_because(SSO_ACCOUNT_REASON, SSO_ACCOUNT_MESSAGE))
+}
+
+/// The refusal for a password sent with a new staff account while company sign-in is on.
+fn sso_no_password_refusal() -> AppError {
+    AppError(PdmError::conflict_because(SSO_NO_PASSWORD_REASON, SSO_NO_PASSWORD_MESSAGE))
+}
+
+/// `error.reason` of every refusal that says the account uses the company sign-in.
+pub(crate) const SSO_ACCOUNT_REASON: &str = "sso_account";
+/// The message of [`SSO_ACCOUNT_REASON`].
+pub(crate) const SSO_ACCOUNT_MESSAGE: &str =
+    "This account uses the company sign-in. Its password lives in the company account.";
+/// `error.reason` for a password sent with a new staff account while company sign-in is on.
+pub(crate) const SSO_NO_PASSWORD_REASON: &str = "sso_account_no_password";
+/// The message of [`SSO_NO_PASSWORD_REASON`].
+pub(crate) const SSO_NO_PASSWORD_MESSAGE: &str = "Staff accounts use the company sign-in. Leave the password empty.";
+
+/// How a new account signs in. With company sign-in on, a staff account is `sso` and takes no
+/// password. Any other account is `password`. `Err` holds the reason for a password given to a
+/// company sign-in account.
+pub(crate) fn new_account_sign_in(
+    kind: &str,
+    sso_on: bool,
+    password_given: bool,
+) -> Result<&'static str, &'static str> {
+    if kind != "staff" || !sso_on {
+        return Ok("password");
+    }
+    if password_given {
+        return Err(SSO_NO_PASSWORD_REASON);
+    }
+    Ok("sso")
+}
+
+// ── Leaver sync (SCIM) ───────────────────────────────────────────────────
+
+/// Runs the SCIM link rule for the organization after a change that can link a user: a user made
+/// or invited, a user moved to the company sign-in, a confirmed company link. Does nothing when SCIM
+/// is off or the organization is not the one `PDM_OIDC_ORG` names. A failure logs at warn and never
+/// fails the request that made the change.
+pub(crate) async fn scim_relink_after_change(state: &AppState, org: Uuid) {
+    let Some(config) = state.scim.as_ref() else {
+        return;
+    };
+    match pdm_db::find_org_id_by_name(&state.pool, &config.org_name).await {
+        Ok(Some(scim_org)) if scim_org == org => {}
+        Ok(_) => return,
+        Err(_) => {
+            tracing::warn!("SCIM link check skipped: the organization lookup failed");
+            return;
+        }
+    }
+    let issuer = config.issuer.clone();
+    if crate::scim::scim_relink(&state.pool, org, Some(issuer.as_str())).await.is_err() {
+        tracing::warn!("SCIM link check failed after a user change");
+    }
+}
+
+/// GET /scim/status (admin): whether leaver sync is on, the mirror rows with no PDM user, and the
+/// active company sign-in users that no mirror row covers.
+pub async fn scim_status_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    // Off unless SCIM is on and the caller's org is the SCIM org (PDM_OIDC_ORG), so another org's
+    // admin never sees this org's rows as uncovered.
+    let Some(config) = state.scim.as_ref() else {
+        return Ok(Json(serde_json::json!({ "enabled": false })));
+    };
+    match pdm_db::find_org_id_by_name(&state.pool, &config.org_name).await? {
+        Some(scim_org) if scim_org == org => {}
+        _ => return Ok(Json(serde_json::json!({ "enabled": false }))),
+    }
+    // The provider sends a change only when its own diff finds one, so the card links the rows first.
+    scim_relink_after_change(&state, org).await;
+    let unlinked = pdm_db::list_unlinked_scim_users(&state.pool, org).await?;
+    let uncovered = pdm_db::list_uncovered_sso_users(&state.pool, org).await?;
+    Ok(Json(scim_status_json(&unlinked, &uncovered)))
+}
+
+/// The answer of `GET /scim/status` when SCIM is on. No ids of mirror rows, only the fields the
+/// admin page shows (uncovered users carry their PDM id).
+fn scim_status_json(unlinked: &[pdm_db::ScimUser], uncovered: &[pdm_db::ScimUncoveredUser]) -> serde_json::Value {
+    let unlinked: Vec<serde_json::Value> = unlinked
+        .iter()
+        .map(|row| serde_json::json!({ "user_name": row.user_name, "email": row.email, "active": row.active }))
+        .collect();
+    let uncovered: Vec<serde_json::Value> = uncovered
+        .iter()
+        .map(|user| serde_json::json!({ "id": user.id, "email": user.email, "display_name": user.display_name }))
+        .collect();
+    serde_json::json!({ "enabled": true, "unlinked": unlinked, "uncovered": uncovered })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod scim_status_tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn status_lists_unlinked_rows_and_uncovered_users() {
+        let now = Utc::now();
+        let row = pdm_db::ScimUser {
+            id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            external_id: None,
+            user_name: "jdoe".into(),
+            email: Some("jdoe@example.test".into()),
+            active: false,
+            linked_user_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let uncovered = pdm_db::ScimUncoveredUser {
+            id: Uuid::new_v4(),
+            email: "kim@example.test".into(),
+            display_name: "Kim".into(),
+        };
+        let out = scim_status_json(&[row], &[uncovered]);
+        assert_eq!(out["enabled"], true);
+        assert_eq!(out["unlinked"][0]["user_name"], "jdoe");
+        assert_eq!(out["unlinked"][0]["active"], false);
+        assert!(out["unlinked"][0].get("id").is_none());
+        assert_eq!(out["uncovered"][0]["display_name"], "Kim");
+        assert!(out["uncovered"][0].get("id").is_some());
+    }
+
+    #[test]
+    fn status_with_no_rows_has_empty_lists() {
+        let out = scim_status_json(&[], &[]);
+        assert_eq!(out["unlinked"].as_array().map(Vec::len), Some(0));
+        assert_eq!(out["uncovered"].as_array().map(Vec::len), Some(0));
+    }
+}
+
+/// The audit row of an invitation. `emailed` is false when the link or its mail failed.
+async fn record_invite(
+    state: &AppState,
+    org: Uuid,
+    admin: Uuid,
+    user: &pdm_core::User,
+    role: &str,
+    kind: &str,
+    emailed: bool,
+) -> Result<(), AppError> {
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin),
+        "",
+        "user.invited",
+        "user",
+        Some(user.id),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind, "emailed": emailed })),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The organization's name for a mail. A missing one gives a generic name.
+async fn org_name_of(state: &AppState, org: Uuid) -> Result<String, AppError> {
+    Ok(pdm_db::get_org_by_id(&state.pool, org)
         .await?
         .map(|o| o.name)
-        .unwrap_or_else(|| "your organization".into());
-    let body_text = crate::mail::invite_body(&mail, &user.email, &password, &org_name);
-    if let Err(e) = crate::mail::send_mail(
-        &mail,
-        &user.email,
-        &format!("Invitation to {org_name} on Foundry PDM"),
-        &body_text,
-    )
-    .await
-    {
-        return Err(AppError(PdmError::Internal(format!(
-            "user created but the invite email failed: {e}"
-        ))));
+        .unwrap_or_else(|| "your organization".into()))
+}
+
+// ── One-time password links ─────────────────────────────────────────────
+
+/// A new link's token: 32 random bytes, hex encoded.
+fn new_link_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// The SHA-256 of a link token, hex encoded. Only this is stored.
+fn link_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// A token as this server makes them: 64 hex characters. Anything else is unusable without a lookup.
+fn well_formed_link_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// When a new link of this purpose stops working.
+fn link_expiry(state: &AppState, purpose: &str) -> chrono::DateTime<chrono::Utc> {
+    let now = chrono::Utc::now();
+    if purpose == "invite" {
+        now + chrono::Duration::hours(state.auth.invite_link_hours)
+    } else {
+        now + chrono::Duration::minutes(state.auth.reset_link_minutes)
     }
+}
+
+/// Store a new link for `user` and return when it stops working and the link itself. A new link
+/// replaces the user's unused ones. The portal address must be set (see `PORTAL_ADDRESS_NEEDED`).
+async fn new_password_link(
+    state: &AppState,
+    mail: &crate::mail::MailSettings,
+    user: &pdm_core::User,
+    purpose: &str,
+    by: Option<Uuid>,
+) -> Result<(chrono::DateTime<chrono::Utc>, String), AppError> {
+    let token = new_link_token();
+    let Some(link) = mail.portal_link(&format!("pw={token}")) else {
+        return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
+    };
+    let expires = link_expiry(state, purpose);
+    pdm_db::create_password_link(&state.pool, user.id, user.org_id, purpose, &link_hash(&token), expires, by).await?;
+    Ok((expires, link))
+}
+
+/// Make a one-time password link for `user` and mail it. Returns when it stops working.
+async fn mail_password_link(
+    state: &AppState,
+    sendable: &crate::mail::SendableMail,
+    user: &pdm_core::User,
+    purpose: &str,
+    by: Option<Uuid>,
+) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+    let org_name = org_name_of(state, user.org_id).await?;
+    let (expires, link) = new_password_link(state, sendable.as_settings(), user, purpose, by).await?;
+    let (subject, text) = link_mail(&org_name, user, purpose, expires, &link);
+    crate::mail::send_mail(sendable, &user.email, &subject, &text).await?;
+    Ok(expires)
+}
+
+/// The subject and text of a mail that carries a link of this purpose.
+fn link_mail(
+    org_name: &str,
+    user: &pdm_core::User,
+    purpose: &str,
+    expires: chrono::DateTime<chrono::Utc>,
+    link: &str,
+) -> (String, String) {
+    let until = expires.format("%Y-%m-%d %H:%M UTC").to_string();
+    if purpose == "invite" {
+        (
+            format!("Invitation to {org_name} on Foundry PDM"),
+            crate::mail::invite_link_body(org_name, &user.email, link, &until),
+        )
+    } else {
+        (
+            format!("Choose a new password for Foundry PDM ({org_name})"),
+            crate::mail::reset_link_body(org_name, &user.email, link, &until),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkReq {
+    /// Mail the link (the default). `false` returns it, for the administrator to pass on by hand.
+    pub send: Option<bool>,
+}
+
+/// POST /users/{user_id}/password-link: a one-time link for a user to choose a password (admin).
+/// An invitation again for a user with no password yet, else a new-password link. The link is
+/// mailed, or with `send: false` returned for the administrator to pass on. The link itself is
+/// never logged or audited.
+pub async fn create_password_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<PasswordLinkReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    if target.org_id != org {
+        return Err(AppError(PdmError::Forbidden("user not in this org".into())));
+    }
+    // A password link lets its holder choose the password, so it is a password change.
+    require_may_manage(admin, &target)?;
+    // A company sign-in account has no password to choose, so no link is made.
+    if pdm_db::get_user_sign_in(&state.pool, target.id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
+    if !target.active {
+        return Err(AppError(PdmError::BadRequest("the account is disabled. Enable it first".into())));
+    }
+    let purpose = if target.password_hash.as_deref().is_some_and(|h| !h.is_empty()) { "reset" } else { "invite" };
+    let mail = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let send = body.send.unwrap_or(true);
+    let (expires, link) = if send {
+        if !mail.configured() {
+            return Err(AppError(PdmError::BadRequest("mail is not configured. Set it in Settings".into())));
+        }
+        // The secrets are opened before the link row exists, so a refused key creates nothing.
+        let sendable = crate::mail_oauth_routes::sendable(&state, org, &mail).await?;
+        (mail_password_link(&state, &sendable, &target, purpose, Some(admin.id)).await?, None)
+    } else {
+        let (expires, link) = new_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?;
+        (expires, Some(link))
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
         Some(admin.id),
         "",
-        "user.invited",
+        "user.password_link_made",
         "user",
-        Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role })),
+        Some(user_id),
+        Some(serde_json::json!({ "purpose": purpose, "emailed": send })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user, "emailed": true }).into())
+    Ok(serde_json::json!({ "purpose": purpose, "emailed": send, "expires_at": expires, "link": link }).into())
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkCheckReq {
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkUseReq {
+    pub token: String,
+    pub password: String,
+}
+
+/// The usable link for a token. Each failed try counts against the client's address (and waits
+/// once there are too many). Every other case gets the same `link_unusable` answer: unknown, used,
+/// expired, replaced, or an account that is off.
+async fn usable_link(
+    state: &AppState,
+    ip_key: Option<&str>,
+    token: &str,
+) -> Result<pdm_db::PasswordLinkFound, AppError> {
+    crate::security::check_ip_locked(state, ip_key).await?;
+    // A link of a company sign-in account is refused, also one made before the move. The link is
+    // marked used, so it can't be tried again.
+    if well_formed_link_token(token) {
+        let hash = link_hash(token);
+        if pdm_db::password_link_sign_in(&state.pool, &hash).await?.as_deref() == Some("sso") {
+            pdm_db::void_password_link(&state.pool, &hash).await?;
+            return Err(sso_account_refusal());
+        }
+    }
+    let found = if well_formed_link_token(token) {
+        pdm_db::find_password_link(&state.pool, &link_hash(token)).await?
+    } else {
+        None
+    };
+    match found {
+        Some(found) if found.active => Ok(found),
+        _ => {
+            crate::security::note_ip_failure(state, ip_key).await?;
+            Err(AppError(PdmError::LinkUnusable))
+        }
+    }
+}
+
+/// Add `web_sessions_ended` to a password answer. It is set only when `PDM_PASSWORD_ENDS_SESSIONS`
+/// is on, so the answer keeps its old shape otherwise.
+fn with_web_sessions_ended(mut reply: serde_json::Value, web_sessions_ended: Option<u64>) -> serde_json::Value {
+    if let Some(n) = web_sessions_ended {
+        reply["web_sessions_ended"] = serde_json::json!(n);
+    }
+    reply
+}
+
+/// POST /auth/password-link/check: public. Says whose link this is and what it is for, for the
+/// portal's page. Nothing else is said.
+pub async fn password_link_check(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<PasswordLinkCheckReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let found = usable_link(&state, crate::security::link_ip_key(&ip).as_deref(), &body.token).await?;
+    Ok(serde_json::json!({
+        "email": found.email,
+        "purpose": found.purpose,
+        "password_min_length": state.auth.password.rules.min_chars,
+    })
+    .into())
+}
+
+/// POST /auth/password-link: public. Chooses a password with a one-time link. The password is
+/// checked before the link is used, so a refused password leaves the link working. Using the link
+/// sets the password, clears the user's sign-in throttle and ends the user's web sign-ins. It does
+/// not sign in, so the person signs in with the new password.
+pub async fn password_link_use(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<PasswordLinkUseReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = crate::security::link_ip_key(&ip);
+    let found = usable_link(&state, ip_key.as_deref(), &body.token).await?;
+    // The same rule as `set_user_password_handler`.
+    if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &found.email) {
+        return Err(AppError(PdmError::Validation(problem)));
+    }
+    let hash = pdm_db::hash_password(&body.password)?;
+    let (link, web_sessions_ended) = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
+        pdm_db::PasswordLinkUse::Done {
+            link,
+            web_sessions_ended,
+        } => (link, web_sessions_ended),
+        // The link was used or expired between the check and this use.
+        pdm_db::PasswordLinkUse::Unusable => {
+            crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+            return Err(AppError(PdmError::LinkUnusable));
+        }
+        // The account moved to the company sign-in after the link was made.
+        pdm_db::PasswordLinkUse::SsoAccount => return Err(sso_account_refusal()),
+    };
+    pdm_db::clear_sign_in_failures_for_user(&state.pool, link.org_id, &found.email).await?;
+    // The link already ends the account's web sign-ins. The count is reported when the setting is on.
+    let web_sessions_ended = state.auth.password.ends_sessions.then_some(web_sessions_ended);
+    let detail = match web_sessions_ended {
+        Some(n) => serde_json::json!({ "purpose": link.purpose, "web_sessions_ended": n }),
+        None => serde_json::json!({ "purpose": link.purpose }),
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        link.org_id,
+        Some(link.user_id),
+        "",
+        "user.password_set_by_link",
+        "user",
+        Some(link.user_id),
+        Some(detail),
+    )
+    .await?;
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true, "email": found.email }), web_sessions_ended).into())
 }
 
 #[derive(Deserialize)]
@@ -3880,6 +5429,29 @@ pub async fn list_users_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let users = pdm_db::list_users(&state.pool, org).await?;
+    // Each account with its kind, from one query for the whole list.
+    let kinds = pdm_db::user_kinds(&state.pool, org).await?;
+    // Each account's sign-in method and company link. Three queries for the whole list, not one
+    // per user.
+    let methods = pdm_db::sign_in_methods(&state.pool, org).await?;
+    let identities = pdm_db::list_org_identities(&state.pool, org).await?;
+    let caller_is_admin = authed.user.as_ref().is_some_and(|u| u.role == "admin");
+    let users: Vec<serde_json::Value> = users
+        .iter()
+        .map(|u| {
+            let mut v = serde_json::json!(u);
+            let kind = kinds.iter().find(|(id, _)| *id == u.id).map(|(_, k)| k.as_str());
+            let sign_in = methods.iter().find(|(id, _)| *id == u.id).map_or("password", |(_, m)| m.as_str());
+            let links: Vec<pdm_db::UserIdentity> =
+                identities.iter().filter(|i| i.user_id == u.id).cloned().collect();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("kind".into(), serde_json::json!(kind));
+                o.extend(sign_in_fields(sign_in, &links));
+            }
+            hide_sso_link_fields(&mut v, caller_is_admin);
+            v
+        })
+        .collect();
     Ok(serde_json::json!({ "users": users }).into())
 }
 
@@ -3899,11 +5471,34 @@ pub async fn set_user_password_handler(
         return Err(AppError(PdmError::Forbidden("user not in this org".into())));
     }
     require_may_manage(admin, &target)?;
-    if body.password.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
+    // An account on the company sign-in gets no password from an admin.
+    if pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
+    if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &target.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.password)?;
-    pdm_db::set_user_password(&state.pool, user_id, &hash).await?;
+    if !pdm_db::set_user_password(&state.pool, user_id, &hash).await? {
+        return Err(sso_account_refusal());
+    }
+    // A new password voids the links sent before it.
+    let links_voided = pdm_db::void_password_links(&state.pool, user_id).await?;
+    // A new password ends a sign-in wait or hold on the account.
+    let sign_in_cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
+    // The admin's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user_id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
+    let mut detail = serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided });
+    if let Some(n) = web_sessions_ended {
+        detail["web_sessions_ended"] = serde_json::json!(n);
+    }
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3912,10 +5507,34 @@ pub async fn set_user_password_handler(
         "user.password_set",
         "user",
         Some(user_id),
-        None,
+        Some(detail),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
+}
+
+/// DELETE /users/{user_id}/sign-in-lock: clear a user's failed sign-ins and any wait or hold they
+/// caused (admin). `cleared` is false when there was nothing to clear.
+pub async fn clear_sign_in_lock_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    if target.org_id != org {
+        return Err(AppError(PdmError::Forbidden("user not in this org".into())));
+    }
+    require_may_manage(admin, &target)?;
+    let cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
+    if cleared {
+        pdm_db::record_audit(&state.pool, org, Some(admin.id), "", "user.sign_in_cleared", "user", Some(user_id), None)
+            .await?;
+    }
+    Ok(serde_json::json!({ "cleared": cleared }).into())
 }
 
 #[derive(Deserialize)]
@@ -3947,9 +5566,25 @@ pub async fn update_user_handler(
             "invalid role '{role}'"
         ))));
     }
+    // An outside account has the viewer role only.
+    if role != "viewer" && pdm_db::user_kind(&state.pool, user_id).await?.as_deref() != Some("staff") {
+        return Err(AppError(PdmError::Validation(
+            "outside accounts have the viewer role. Make the account staff first.".into(),
+        )));
+    }
     let display = body.display_name.as_deref().unwrap_or(&target.display_name);
     let active = body.active.unwrap_or(target.active);
-    let user = pdm_db::update_user(&state.pool, org, user_id, display, role, active).await?;
+    let user = pdm_db::update_user_requested(
+        &state.pool,
+        org,
+        user_id,
+        display,
+        role,
+        active,
+        state.oidc.is_some(),
+        body.active,
+    )
+    .await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3961,7 +5596,364 @@ pub async fn update_user_handler(
         Some(serde_json::json!({ "display_name": display, "role": role, "active": active })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await? }).into())
+}
+
+#[derive(Deserialize)]
+pub struct SetKindReq {
+    pub kind: String,
+}
+
+/// PUT /users/{user_id}/kind: make an account staff or outside (admin). An outside account gets
+/// the viewer role and sees only the projects it is a member of, which is none at first. A staff
+/// account loses its memberships and sees every project. An administrator cannot change the kind
+/// of their own account.
+pub async fn set_user_kind_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<SetKindReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Validation(
+            "An administrator cannot change the kind of their own account.".into(),
+        )));
+    }
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .filter(|u| u.org_id == org)
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    require_may_manage(admin, &target)?;
+    // A host admin's account stays staff, because a host admin must be an active administrator.
+    // Revoke host admin first.
+    if target.is_host_admin && body.kind == "outside" {
+        return Err(AppError(PdmError::Validation(
+            "A host admin's account stays staff. Revoke host admin first.".into(),
+        )));
+    }
+    // An account that signs in through the company must move back to a password first with
+    // pdm-cli. An outside account always has a password.
+    if body.kind == "outside" && pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
+        return Err(AppError(PdmError::Conflict(
+            "Move this user back to a password with pdm-cli first.".into(),
+        )));
+    }
+    let user = pdm_db::set_user_kind(&state.pool, org, user_id, &body.kind, state.oidc.is_some()).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.kind_changed",
+        "user",
+        Some(user_id),
+        Some(serde_json::json!({ "kind": body.kind, "role": user.role })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "user": user_answer(&state, &user).await?, "kind": body.kind })))
+}
+
+// ── Company sign-in admin controls ───────────────────────────────────────
+
+/// Why `PUT /users/{user_id}/sign-in` refuses a move (see [`sign_in_move`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignInRefusal {
+    /// The requested value is neither `sso` nor `password`.
+    Value,
+    /// Only pdm-cli moves a user back to a password.
+    Password,
+    /// Company sign-in is off on this server.
+    SsoOff,
+    /// Outside accounts always sign in with a password.
+    Outside,
+}
+
+/// What `PUT /users/{user_id}/sign-in` does with a request: `Ok(true)` moves the user to the
+/// company sign-in, `Ok(false)` finds the user there already.
+pub(crate) fn sign_in_move(
+    kind: &str,
+    current: &str,
+    requested: &str,
+    sso_on: bool,
+) -> Result<bool, SignInRefusal> {
+    match requested {
+        "sso" => {}
+        "password" => return Err(SignInRefusal::Password),
+        _ => return Err(SignInRefusal::Value),
+    }
+    if !sso_on {
+        return Err(SignInRefusal::SsoOff);
+    }
+    if kind != "staff" {
+        return Err(SignInRefusal::Outside);
+    }
+    Ok(current != "sso")
+}
+
+/// The company link of a user from its identity rows (`confirmed` per row): `none` with no row,
+/// `pending` when a row is not confirmed yet, else `linked`.
+pub(crate) fn sso_link_state(confirmed: &[bool]) -> &'static str {
+    if confirmed.is_empty() {
+        "none"
+    } else if confirmed.iter().any(|c| !c) {
+        "pending"
+    } else {
+        "linked"
+    }
+}
+
+/// The company-link fields of an answer. Only an admin may see them, because they hold emails and
+/// subjects of other people's accounts.
+const SSO_LINK_FIELDS: [&str; 4] = ["sso_link", "sso_link_email", "sso_link_subject", "sso_link_created_at"];
+
+/// Removes the company-link fields from an answer unless the caller is an admin. `sign_in` stays.
+pub(crate) fn hide_sso_link_fields(v: &mut serde_json::Value, caller_is_admin: bool) {
+    if caller_is_admin {
+        return;
+    }
+    if let Some(o) = v.as_object_mut() {
+        for field in SSO_LINK_FIELDS {
+            o.remove(field);
+        }
+    }
+}
+
+/// The sign-in fields of an admin answer: the method, the link state, and the first link's email
+/// at link time, subject and creation time (null when there is no link).
+fn sign_in_fields(sign_in: &str, links: &[pdm_db::UserIdentity]) -> serde_json::Map<String, serde_json::Value> {
+    let confirmed: Vec<bool> = links.iter().map(|l| l.confirmed_at.is_some()).collect();
+    let first = links.first();
+    let mut m = serde_json::Map::new();
+    m.insert("sign_in".into(), serde_json::json!(sign_in));
+    m.insert("sso_link".into(), serde_json::json!(sso_link_state(&confirmed)));
+    m.insert("sso_link_email".into(), serde_json::json!(first.map(|l| l.email_at_link.as_str())));
+    m.insert("sso_link_subject".into(), serde_json::json!(first.map(|l| l.subject.as_str())));
+    m.insert("sso_link_created_at".into(), serde_json::json!(first.map(|l| l.created_at)));
+    m
+}
+
+/// One user as an admin answer: the account JSON with its sign-in fields.
+async fn user_answer(state: &AppState, user: &User) -> Result<serde_json::Value, AppError> {
+    let sign_in = pdm_db::get_user_sign_in(&state.pool, user.id)
+        .await?
+        .unwrap_or_else(|| "password".into());
+    let links = pdm_db::list_user_identities(&state.pool, user.id).await?;
+    let mut v = serde_json::json!(user);
+    if let Some(o) = v.as_object_mut() {
+        o.extend(sign_in_fields(&sign_in, &links));
+    }
+    Ok(v)
+}
+
+/// The user with this id in the caller's organization. An unknown user and one in another
+/// organization both answer 404, so ids can't be probed across organizations.
+async fn org_user(state: &AppState, org: Uuid, user_id: Uuid) -> Result<User, AppError> {
+    pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .filter(|u| u.org_id == org)
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))
+}
+
+#[derive(Deserialize)]
+pub struct SetSignInReq {
+    pub sign_in: String,
+}
+
+/// PUT /users/{user_id}/sign-in: moves a staff account to the company sign-in (admin). Only
+/// pdm-cli moves an account back to a password (`pdm-cli set-sign-in`).
+pub async fn set_sign_in_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<SetSignInReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    require_may_manage(&admin, &target)?;
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Conflict(pdm_db::SELF_SSO_MESSAGE.into())));
+    }
+    let facts = pdm_db::get_user_sso_facts(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    let moved = match sign_in_move(&facts.kind, &facts.sign_in, &body.sign_in, state.oidc.is_some()) {
+        Ok(moved) => moved,
+        Err(SignInRefusal::Value) => {
+            return Err(AppError(PdmError::Validation("sign_in must be 'sso' or 'password'".into())));
+        }
+        Err(SignInRefusal::Password) => {
+            return Err(AppError(PdmError::Forbidden(
+                "Only pdm-cli on the server can move a user back to a password.".into(),
+            )));
+        }
+        Err(SignInRefusal::SsoOff) => {
+            return Err(AppError(PdmError::Conflict("Company sign-in is off on this server.".into())));
+        }
+        Err(SignInRefusal::Outside) => {
+            return Err(AppError(PdmError::Conflict(
+                "Only staff accounts can use the company sign-in. Outside accounts use a password.".into(),
+            )));
+        }
+    };
+    // Runs also when the account is already on the company sign-in, so a stale hash, an open link
+    // or a web token is always cleaned. It refuses a move that would leave no admin on a password.
+    let cleared = pdm_db::move_user_to_sso_guarded(&state.pool, user_id).await?;
+    scim_relink_after_change(&state, org).await;
+    if moved || cleared.changed {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "user.sign_in_method",
+            "user",
+            Some(user_id),
+            Some(serde_json::json!({ "from": facts.sign_in, "to": "sso", "sessions_ended": cleared.sessions_ended })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({
+        "user": user_answer(&state, &target).await?,
+        "sessions_ended": cleared.sessions_ended,
+    })))
+}
+
+/// POST /users/{user_id}/sso-link/confirm: an admin confirms the company link that a pending
+/// sign-in made (admin). The confirming admin may not be the user.
+pub async fn confirm_sso_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Forbidden(
+            "an administrator can't confirm their own company sign-in link".into(),
+        )));
+    }
+    require_may_manage(&admin, &target)?;
+    let pending = pdm_db::list_user_identities(&state.pool, user_id)
+        .await?
+        .into_iter()
+        .find(|i| i.confirmed_at.is_none())
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("no pending company sign-in link for user {user_id}"))))?;
+    if !pdm_db::confirm_user_identity(&state.pool, pending.id, admin.id).await? {
+        return Err(AppError(PdmError::Conflict(
+            "the company sign-in link is no longer pending: reload the user list".into(),
+        )));
+    }
+    scim_relink_after_change(&state, org).await;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.sso_link_confirmed",
+        "user",
+        Some(user_id),
+        None,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "user": user_answer(&state, &target).await? })))
+}
+
+/// DELETE /users/{user_id}/sso-link: removes every company sign-in link of a user (admin). The
+/// next company sign-in makes a new link by email. No link: 404.
+pub async fn remove_sso_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    require_may_manage(&admin, &target)?;
+    if pdm_db::list_user_identities(&state.pool, user_id).await?.is_empty() {
+        return Err(AppError(PdmError::NotFound(format!("no company sign-in link for user {user_id}"))));
+    }
+    let removed = pdm_db::delete_user_identities(&state.pool, user_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.sso_link_removed",
+        "user",
+        Some(user_id),
+        Some(serde_json::json!({ "removed": removed })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "removed": removed, "user": user_answer(&state, &target).await? })))
+}
+
+/// GET /projects/{project_id}/members: the outside accounts that may see a project (admin).
+pub async fn list_project_members_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let members = pdm_db::list_project_members(&state.pool, org, project_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    Ok(Json(serde_json::json!({ "members": members })))
+}
+
+/// PUT /projects/{project_id}/members/{user_id}: let an outside account see a project (admin).
+pub async fn add_project_member_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, user_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let added = pdm_db::add_project_member(&state.pool, org, project_id, user_id, admin.id).await?;
+    if added {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "project.member_added",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({ "user_id": user_id })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({ "added": added })))
+}
+
+/// DELETE /projects/{project_id}/members/{user_id}: stop an outside account seeing a project
+/// (admin). The change applies to the account's next request.
+pub async fn remove_project_member_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, user_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let removed = pdm_db::remove_project_member(&state.pool, org, project_id, user_id).await?;
+    if removed {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "project.member_removed",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({ "user_id": user_id })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
 #[derive(Deserialize)]
@@ -3980,7 +5972,14 @@ pub async fn set_host_admin_handler(
     Json(body): Json<HostAdminReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let host = require_host_admin(&authed)?.clone();
-    let (user, changed) = pdm_db::set_host_admin(&state.pool, user_id, body.host_admin).await?;
+    // An outside account can't be a host admin. The database refuses it too.
+    if body.host_admin && pdm_db::user_kind(&state.pool, user_id).await?.is_some_and(|k| k != "staff") {
+        return Err(AppError(PdmError::BadRequest(
+            "an outside account can't be a host administrator".into(),
+        )));
+    }
+    let (user, changed) =
+        pdm_db::set_host_admin(&state.pool, user_id, body.host_admin, state.oidc.is_some()).await?;
     if changed {
         let action = if body.host_admin {
             "user.host_admin_granted"
@@ -4006,7 +6005,7 @@ pub async fn set_host_admin_handler(
             .await?;
         }
     }
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await? }).into())
 }
 
 /// GET /host-admins — every host admin on the server and their organization (host admin only).
@@ -4872,6 +6871,11 @@ pub struct CreateCamProjectReq {
     pub name: String,
     pub source: Option<String>,
     pub tool_ids: Option<Vec<Uuid>>,
+    /// The CAM client that makes the project's programs, and its version.
+    #[serde(default)]
+    pub generator: Option<String>,
+    #[serde(default)]
+    pub generator_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4884,6 +6888,26 @@ pub struct CreateNcProgramReq {
     pub post_processor_id: Option<Uuid>,
     pub post_processor_version: Option<String>,
     pub gcode_sha256: Option<String>,
+    /// The file name for the G-code download. The server sends `<id>.nc` when it is not given.
+    pub file_name: Option<String>,
+    /// Made by the client. A request with an id that is stored already for this item returns
+    /// the stored program with `duplicate: true`.
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    /// The CAM client that made the program, and its version.
+    #[serde(default)]
+    pub generator: Option<String>,
+    #[serde(default)]
+    pub generator_version: Option<String>,
+    /// Messages the client raised while it made the program.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The input versions the program was made from.
+    #[serde(default)]
+    pub inputs: Vec<pdm_db::NcProgramInputIn>,
+    /// The checks the client ran on the program. A failed check needs an acknowledge to release.
+    #[serde(default)]
+    pub checks: Vec<pdm_db::NcCheckIn>,
 }
 
 #[derive(Deserialize)]
@@ -4969,21 +6993,119 @@ pub async fn create_cam_project(
         &body.name,
         body.source.as_deref(),
         &tools,
+        body.generator.as_deref(),
+        body.generator_version.as_deref(),
     )
     .await?;
     Ok(serde_json::json!({ "cam_project": c }).into())
+}
+
+/// GET /cam-projects/{id}/events: the build and refresh events of a CAM project, newest first.
+/// Any signed-in user may read them.
+pub async fn list_cam_project_events(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let events = pdm_db::list_cam_project_events(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "events": events }).into())
+}
+
+/// POST /cam-projects/{id}/events: record a build or refresh of a CAM project. A report with an
+/// id already recorded for this project answers with that row and `duplicate: true`, and adds no
+/// audit event. A refresh moves the setup to the event's version.
+pub async fn create_cam_project_event(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<pdm_db::CamProjectEventIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    let (event, duplicate) = pdm_db::record_cam_project_event(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        &body,
+        chrono::Utc::now(),
+    )
+    .await?;
+    if !duplicate {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            if event.event == "built" {
+                "cam_project.built"
+            } else {
+                "cam_project.refreshed"
+            },
+            "cam_project",
+            Some(id),
+            Some(serde_json::json!({
+                "file_version_id": event.file_version_id,
+                "warnings": event.warnings.len(),
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({ "event": event, "duplicate": duplicate }).into())
+}
+
+/// Whether the caller sees unreleased NC programs. Editors and admins do. Viewers, operators and
+/// a service token see released programs only, in every list and in the file download.
+fn sees_unreleased(authed: &Authed) -> bool {
+    authed
+        .user
+        .as_ref()
+        .is_some_and(|u| role_level(&u.role) >= role_level("editor"))
+}
+
+/// The optional query of `GET /nc-programs`. `released=true` gives released programs only.
+/// `item_id` and `cam_project_id` keep the programs of one item or one CAM project.
+#[derive(Deserialize, Default)]
+pub struct NcListQuery {
+    pub released: Option<bool>,
+    pub item_id: Option<Uuid>,
+    pub cam_project_id: Option<Uuid>,
 }
 
 /// GET /nc-programs
 pub async fn list_nc_programs(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
+    Query(query): Query<NcListQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    Ok(
-        serde_json::json!({ "nc_programs": pdm_db::list_nc_programs(&state.pool, org).await? })
-            .into(),
+    let mut programs = pdm_db::list_nc_programs_filtered(
+        &state.pool,
+        org,
+        query.item_id,
+        query.cam_project_id,
     )
+    .await?;
+    if query.released == Some(true) || !sees_unreleased(&authed) {
+        programs.retain(|p| p.released);
+    }
+    Ok(serde_json::json!({ "nc_programs": programs }).into())
+}
+
+/// GET /nc-programs/{id}: one NC program. Below the editor role only a released program is shown.
+/// An unreleased one gets the 404 of an unknown id.
+pub async fn get_nc_program(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let program = pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    Ok(serde_json::json!({ "nc_program": program }).into())
 }
 
 /// POST /nc-programs
@@ -4992,9 +7114,17 @@ pub async fn create_nc_program(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateNcProgramReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
-    let n = pdm_db::create_nc_program(
+    let prov = pdm_db::NcProgramProvenance {
+        id: body.id,
+        generator: body.generator,
+        generator_version: body.generator_version,
+        warnings: body.warnings,
+        inputs: body.inputs,
+        checks: body.checks,
+    };
+    let (n, duplicate) = pdm_db::create_nc_program(
         &state.pool,
         org,
         body.item_id,
@@ -5005,9 +7135,40 @@ pub async fn create_nc_program(
         body.post_processor_id,
         body.post_processor_version.as_deref(),
         body.gcode_sha256.as_deref(),
+        body.file_name.as_deref(),
+        &prov,
+        user.id,
     )
     .await?;
-    Ok(serde_json::json!({ "nc_program": n }).into())
+    Ok(serde_json::json!({ "nc_program": n, "duplicate": duplicate }).into())
+}
+
+/// The optional body of `POST /nc-programs/{id}/release`. An empty body means no note and no
+/// acknowledge.
+#[derive(Deserialize, Default)]
+pub struct NcReleaseReq {
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub acknowledge: bool,
+}
+
+/// The optional body of `POST /nc-programs/{id}/withdraw`.
+#[derive(Deserialize, Default)]
+pub struct NcNoteReq {
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Read an optional JSON body. An empty body gives the default value.
+fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    bytes: &[u8],
+) -> Result<T, AppError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| AppError(PdmError::BadRequest(format!("the body is not valid JSON: {e}"))))
 }
 
 /// POST /nc-programs/{id}/release
@@ -5015,11 +7176,229 @@ pub async fn release_nc_program(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    let req: NcReleaseReq = optional_json_body(&body)?;
+    let note = req.note.trim().to_string();
+    let n = pdm_db::release_nc_program(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        &note,
+        req.acknowledge,
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "nc_program.released",
+        "nc_program",
+        Some(id),
+        Some(serde_json::json!({
+            "note": note,
+            "acknowledged": req.acknowledge && n.outdated,
+            "warnings": n.warnings.len(),
+            "failed_checks": n.failed_checks,
+        })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "nc_program": n }).into())
+}
+
+/// POST /nc-programs/{id}/withdraw
+pub async fn withdraw_nc_program(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    let req: NcNoteReq = optional_json_body(&body)?;
+    let note = req.note.trim().to_string();
+    let n = pdm_db::withdraw_nc_program(&state.pool, org, id, user.id, &note).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "nc_program.withdrawn",
+        "nc_program",
+        Some(id),
+        Some(serde_json::json!({ "note": note })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "nc_program": n }).into())
+}
+
+/// GET /nc-programs/{id}/releases: the release log, oldest first.
+pub async fn list_nc_program_releases(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_user(&authed)?;
+    let org = require_org(&authed);
+    let releases = pdm_db::list_nc_program_releases(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "releases": releases }).into())
+}
+
+/// The name in `content-disposition`. Quotes are removed. A non-ASCII character becomes `_`,
+/// because a header value holds ASCII only. An NC program with no name gets `<id>.nc`.
+fn nc_download_name(program: &pdm_core::NcProgram) -> String {
+    let name: String = program
+        .file_name
+        .as_deref()
+        .unwrap_or_default()
+        .replace('"', "")
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    if name.trim().is_empty() {
+        format!("{}.nc", program.id)
+    } else {
+        name
+    }
+}
+
+/// GET /nc-programs/{id}/inputs: the input versions of an NC program, by role. Below the editor
+/// role only a released program is shown. An unreleased one gets the 404 of an unknown id.
+pub async fn list_nc_program_inputs(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    let inputs = pdm_db::list_nc_program_inputs(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "inputs": inputs }).into())
+}
+
+/// GET and HEAD /nc-programs/{id}/file: the G-code file of an NC program. Below the editor role
+/// only a released program is served. A GET adds one pull row. A HEAD adds none and sends no
+/// body.
+pub async fn download_nc_program_file(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    method: axum::http::Method,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let program = pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    let sha = program.gcode_sha256.clone().ok_or_else(|| {
+        AppError(PdmError::conflict_because(
+            "no_program_file",
+            "this program has no G-code file",
+        ))
+    })?;
+    // A digest with no upload in the organization has no file either.
+    let blob = pdm_db::get_blob_by_sha(&state.pool, org, &sha)
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::conflict_because(
+                "no_program_file",
+                "this program has no G-code file",
+            ))
+        })?;
+
+    let (length, body) = if method == axum::http::Method::GET {
+        let data = state
+            .store
+            .get_by_sha(&blob.sha256)
+            .await
+            .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+        pdm_db::record_nc_program_pull(
+            &state.pool,
+            org,
+            id,
+            &blob.sha256,
+            authed.user.as_ref().map(|u| u.id),
+        )
+        .await?;
+        (data.len().to_string(), axum::body::Body::from(data))
+    } else {
+        (blob.size_bytes.to_string(), axum::body::Body::empty())
+    };
+    let response = axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", length)
+        .header("content-digest", format!("sha-256={}", blob.sha256))
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{}\"", nc_download_name(&program)),
+        )
+        .body(body)
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
+    Ok(response)
+}
+
+/// GET /nc-programs/{id}/pulls: who downloaded the G-code file, newest first. Editors only.
+pub async fn list_nc_program_pulls(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_role(&authed, "editor")?;
     let org = require_org(&authed);
-    let n = pdm_db::release_nc_program(&state.pool, org, id).await?;
-    Ok(serde_json::json!({ "nc_program": n }).into())
+    let pulls = pdm_db::list_nc_program_pulls(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "pulls": pulls }).into())
+}
+
+/// POST /nc-programs/{id}/floor-edits: a shop-floor edit of a pulled NC program. Any signed-in
+/// user may report one. A report with an id already recorded answers with that row and
+/// `duplicate: true`, and adds no audit event.
+pub async fn create_nc_program_floor_edit(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<pdm_db::NcFloorEditIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "viewer")?.clone();
+    let org = require_org(&authed);
+    let (floor_edit, duplicate) =
+        pdm_db::record_nc_program_floor_edit(&state.pool, org, id, user.id, &body).await?;
+    if !duplicate {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "nc_program.floor_edit",
+            "nc_program",
+            Some(id),
+            Some(serde_json::json!({
+                "sha256_after": floor_edit.sha256_after,
+                "lines_added": floor_edit.lines_added,
+                "lines_removed": floor_edit.lines_removed,
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({ "floor_edit": floor_edit, "duplicate": duplicate }).into())
+}
+
+/// GET /nc-programs/{id}/floor-edits: the floor-edit log, newest first. Editors only.
+pub async fn list_nc_program_floor_edits(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let floor_edits = pdm_db::list_nc_program_floor_edits(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "floor_edits": floor_edits }).into())
 }
 
 /// GET /production-jobs
@@ -5145,6 +7524,9 @@ pub async fn item_manufacturing(
         .into_iter()
         .filter(|n| n.item_id == item_id)
         .collect();
+    let sees = sees_unreleased(&authed);
+    // The jobs and the status use every program. Only the list shown below hides unreleased ones.
+    let shown_nc: Vec<_> = item_nc.iter().filter(|n| sees || n.released).collect();
     let item_nc_ids: std::collections::HashSet<Uuid> = item_nc.iter().map(|n| n.id).collect();
     let item_jobs: Vec<_> = jobs
         .into_iter()
@@ -5186,7 +7568,7 @@ pub async fn item_manufacturing(
         "status": status,
         "mfg_setups": item_setups,
         "cam_projects": item_cam,
-        "nc_programs": item_nc,
+        "nc_programs": shown_nc,
         "production_jobs": item_jobs,
         "inspections": item_inspections,
     })
@@ -5214,6 +7596,7 @@ pub async fn manufacturing_dashboard(
         item_ids.insert(n.item_id);
     }
 
+    let sees = sees_unreleased(&authed);
     let mut items: Vec<serde_json::Value> = Vec::new();
     for item_id in &item_ids {
         let i_setups: Vec<_> = setups.iter().filter(|s| &s.item_id == item_id).collect();
@@ -5258,7 +7641,7 @@ pub async fn manufacturing_dashboard(
         items.push(serde_json::json!({
             "item_id": item_id,
             "status": status,
-            "nc_programs": i_nc.len(),
+            "nc_programs": i_nc.iter().filter(|n| sees || n.released).count(),
             "production_jobs": i_jobs.len(),
         }));
     }
@@ -5651,6 +8034,7 @@ async fn flat_pattern_text(state: &AppState, org: Uuid, item_id: Uuid) -> Result
         file_version_id: None,
         layer_cut: None,
         layers_mark: None,
+        layer_roles: None,
         unit: None,
         quantity: 1,
         mirror: false,
@@ -5708,6 +8092,46 @@ pub async fn flat_pattern_preview(
         .header("content-type", "image/svg+xml")
         .body(axum::body::Body::from(svg))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
+}
+
+/// GET /items/{item_id}/flat-pattern/layers — the layers of the item's
+/// nestable flat pattern, each with the role the nest would guess for it:
+/// "cut", "blind" (with the depth a `DEPTH_<mm>` name carries) or "mark".
+/// The nest panel lists these as the part line's layer-role options, so a
+/// line can pin what each layer is instead of leaving it to the names.
+pub async fn flat_pattern_layers(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let text = flat_pattern_text(&state, org, item_id).await?;
+    let dxf = pdm_nesting::dxf::parse(&text)
+        .map_err(|e| AppError(PdmError::Validation(e.to_string())))?;
+    let (_cuts, marks) = pdm_nesting::part::auto_layers(&dxf, &[]);
+    let mut layers: Vec<String> = Vec::new();
+    for p in &dxf.primitives {
+        let l = p.layer();
+        if !layers.iter().any(|x| x.eq_ignore_ascii_case(&l)) {
+            layers.push(l);
+        }
+    }
+    let rows = layers
+        .into_iter()
+        .map(|l| {
+            let depth = pdm_nesting::cnc_layers::blind_depth(&l);
+            let auto = if marks.iter().any(|m| m.eq_ignore_ascii_case(&l)) {
+                "mark"
+            } else if depth.is_some() {
+                "blind"
+            } else {
+                "cut"
+            };
+            serde_json::json!({ "layer": l, "auto": auto, "depth_mm": depth })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({ "item_id": item_id, "layers": rows }).into())
 }
 
 /// GET /sheet-metal/flat-patterns?items=id1,id2,… — export the flat patterns
@@ -5983,6 +8407,14 @@ pub struct NestPartReq {
     /// marking. A specific layer name restricts cutting to that layer.
     pub layer_cut: Option<String>,
     pub layers_mark: Option<Vec<String>>,
+    /// A plan of what each layer of the part's flat pattern does on this nest:
+    /// "cut" (through), "blind" (needs `depth_mm`, a router cut that leaves
+    /// material under it), "mark" (follows the part, not nested) or "ignore".
+    /// Layer names are the file's own, case-sensitive. Layers the plan does
+    /// not name fall back to the name-based detection; when the plan is
+    /// absent, `layer_cut` / `layers_mark` apply instead.
+    #[serde(default)]
+    pub layer_roles: Option<Vec<pdm_core::NestLayerRole>>,
     /// Source unit override: "mm" | "in" | "unknown" (defer to the file).
     pub unit: Option<String>,
     /// Use a mirror of the original geometry for this line (default false).
@@ -6138,6 +8570,11 @@ pub struct CreateLaserNestReq {
     pub seed: Option<i64>,
     #[serde(default)]
     pub parts: Vec<NestPartReq>,
+    /// When set, parts that don't all share the same material/thickness are
+    /// allowed in one run: the user was asked and confirmed to nest them
+    /// together anyway.
+    #[serde(default)]
+    pub mixed_ok: bool,
 }
 
 #[derive(Deserialize)]
@@ -6157,6 +8594,9 @@ struct PartSource {
     revision_label: String,
     layer_cut: String,
     layers_mark: Vec<String>,
+    /// The part line's layer-role plan; empty when the line relies on the
+    /// name-based detection or the legacy `layer_cut` / `layers_mark`.
+    layer_roles: Vec<pdm_core::NestLayerRole>,
     unit: String,
     mirror: bool,
     allow_mirror: bool,
@@ -7122,6 +9562,7 @@ async fn resolve_part_source(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| pdm_nesting::part::LAYER_CUT_AUTO.to_string()),
         layers_mark: req.layers_mark.clone().unwrap_or_default(),
+        layer_roles: validate_layer_roles(&req.layer_roles)?,
         unit: req.unit.clone().unwrap_or(unit),
         mirror: req.mirror,
         allow_mirror: req.allow_mirror,
@@ -7136,6 +9577,46 @@ async fn resolve_part_source(
         material: spec.as_ref().and_then(|s| s.material.clone()),
         thickness_mm: spec.as_ref().and_then(|s| s.thickness_mm),
     })
+}
+
+/// Normalise a part line's layer-role plan: reject unknown roles, blind
+/// entries without a positive depth (mm), and layers named more than once.
+/// An absent plan comes back empty (the worker keeps the legacy behaviour).
+fn validate_layer_roles(
+    roles: &Option<Vec<pdm_core::NestLayerRole>>,
+) -> Result<Vec<pdm_core::NestLayerRole>, AppError> {
+    let Some(roles) = roles else {
+        return Ok(Vec::new());
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in roles {
+        if r.layer.trim().is_empty() {
+            return Err(AppError(PdmError::Validation(
+                "a layer role needs a layer name".into(),
+            )));
+        }
+        let key = r.layer.trim().to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(AppError(PdmError::Validation(format!(
+                "layer {} appears more than once in the layer roles",
+                key
+            ))));
+        }
+        if !r.is_valid() {
+            return Err(AppError(PdmError::Validation(format!(
+                "layer {}: the role must be cut, blind, mark or ignore, and a blind layer \
+                 needs a positive depth in mm",
+                r.layer
+            ))));
+        }
+    }
+    Ok(roles
+        .iter()
+        .map(|r| pdm_core::NestLayerRole {
+            layer: r.layer.trim().to_string(),
+            ..r.clone()
+        })
+        .collect())
 }
 
 /// Normalise a part grain direction to the stored canonical form (default
@@ -7320,17 +9801,20 @@ pub async fn create_laser_nest(
     for p in &body.parts {
         resolved.push(resolve_part_source(&state, org, p).await?);
     }
-    // Mixed material/thickness within one run is rejected.
-    for w in resolved.windows(2) {
-        if w[0].material != w[1].material {
-            return Err(AppError(PdmError::Validation(
-                "all parts in a nest must share the same material (use separate runs)".into(),
-            )));
-        }
-        if w[0].thickness_mm != w[1].thickness_mm {
-            return Err(AppError(PdmError::Validation(
-                "all parts in a nest must share the same thickness (use separate runs)".into(),
-            )));
+    // Mixed material/thickness within one run is rejected unless the user
+    // confirmed to nest the different parts together anyway (mixed_ok).
+    if !body.mixed_ok {
+        for w in resolved.windows(2) {
+            if w[0].material != w[1].material {
+                return Err(AppError(PdmError::Validation(
+                    "all parts in a nest must share the same material (use separate runs)".into(),
+                )));
+            }
+            if w[0].thickness_mm != w[1].thickness_mm {
+                return Err(AppError(PdmError::Validation(
+                    "all parts in a nest must share the same thickness (use separate runs)".into(),
+                )));
+            }
         }
     }
     let material = body
@@ -7395,6 +9879,11 @@ pub async fn create_laser_nest(
             quantity: req.quantity.max(1),
             layer_cut: src.layer_cut.clone(),
             layers_mark: src.layers_mark.clone(),
+            layer_roles: if src.layer_roles.is_empty() {
+                None
+            } else {
+                Some(src.layer_roles.clone())
+            },
             unit: src.unit.clone(),
             mirror: src.mirror,
             allow_mirror: src.allow_mirror,
@@ -7477,6 +9966,29 @@ pub async fn cancel_laser_nest(
     let nest = pdm_db::set_laser_nest_status(&state.pool, org, id, "cancelled", None)
         .await?
         .ok_or_else(|| AppError(PdmError::Conflict("nest already terminal".into())))?;
+    // Its queued run settles at once; its running run is ended by the worker's
+    // watchdog, which kills the solver and settles the job (the nest row is
+    // already cancelled, so the settle is a no-op for it).
+    let nest_id = id.to_string();
+    let _ = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', cancel_requested = false, last_error = '',
+                 progress = NULL, progress_note = 'Ended', updated_at = now()
+          WHERE org_id = $1 AND kind = 'laser.nest' AND status = 'queued'
+            AND payload->>'nest_id' = $2",
+    )
+    .bind(org)
+    .bind(&nest_id)
+    .execute(&state.pool)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE jobs SET cancel_requested = true, progress_note = 'Ending…', updated_at = now()
+          WHERE org_id = $1 AND kind = 'laser.nest' AND status = 'running'
+            AND payload->>'nest_id' = $2",
+    )
+    .bind(org)
+    .bind(&nest_id)
+    .execute(&state.pool)
+    .await;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -7554,6 +10066,7 @@ pub async fn rerun_laser_nest(
             quantity: p.quantity,
             layer_cut: p.layer_cut.clone(),
             layers_mark: p.layers_mark.0.clone(),
+            layer_roles: p.layer_roles.as_ref().map(|j| j.0.clone()),
             unit: p.unit.clone(),
             mirror: p.mirror,
             allow_mirror: p.allow_mirror,
@@ -7780,6 +10293,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
+        .route("/capabilities", get(capabilities))
         .route("/system-info", get(system_info))
         .route(
             "/public/design/{version_id}/{filename}",
@@ -7834,6 +10348,9 @@ pub fn api_router() -> Router<AppState> {
             get(get_mail_settings).put(put_mail_settings),
         )
         .route("/settings/mail/test", post(test_mail_settings))
+        .route("/settings/mail/oauth", delete(crate::mail_oauth_routes::disconnect))
+        .route("/settings/mail/oauth/start", post(crate::mail_oauth_routes::start))
+        .route("/settings/mail/oauth/collect", post(crate::mail_oauth_routes::collect))
         .route(
             "/settings/onshape",
             get(get_onshape_settings).put(put_onshape_settings),
@@ -7858,6 +10375,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/item-counts", get(list_project_item_counts))
         .route("/projects/lookup", get(lookup_project))
+        .route("/paths/problems", get(list_name_problems))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),
@@ -7865,6 +10383,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/projects/{project_id}/onshape-folder/sync",
             post(start_folder_sync),
+        )
+        .route(
+            "/projects/{project_id}/onshape-folder/sync/end",
+            post(end_folder_sync),
         )
         .route(
             "/projects/{project_id}",
@@ -7886,6 +10408,11 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/projects/{project_id}/archive", patch(archive_project))
         .route("/projects/{project_id}/unarchive", patch(unarchive_project))
+        .route("/projects/{project_id}/members", get(list_project_members_handler))
+        .route(
+            "/projects/{project_id}/members/{user_id}",
+            put(add_project_member_handler).delete(remove_project_member_handler),
+        )
         .route(
             "/projects/{project_id}/main-assembly",
             put(set_main_assembly),
@@ -7900,6 +10427,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/items", get(list_items_org))
         .route("/items/lookup", get(lookup_items))
+        .route("/items/by-path", get(find_item_by_path).post(add_item_by_path))
+        .route("/items/paths", get(list_item_paths))
         .route(
             "/items/{item_id}",
             get(get_item).put(update_item).delete(delete_item),
@@ -7921,12 +10450,19 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route(
+            "/items/{item_id}/revisions/{label}/blob",
+            get(download_revision_blob),
+        )
         .route("/items/{item_id}/where-used", get(item_where_used))
         .route(
             "/items/{item_id}/comments",
             get(list_comments).post(add_comment),
         )
         .route("/blobs", put(upload_blob))
+        .route("/versions/{version_id}", get(get_version))
+        .route("/versions/{version_id}/references", get(get_version_references))
+        .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/blob", get(download_version_blob))
         .route(
             "/versions/{version_id}/derived-step",
@@ -7951,15 +10487,23 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/versions/{version_id}/preview", post(regenerate_preview))
         .route("/jobs/{id}", get(get_job_handler))
+        .route("/jobs/{id}/cancel", post(cancel_job_handler))
         .route("/search", get(search))
         .route("/audit", get(audit))
         .route("/events/stream", get(crate::events::stream))
         .route("/home", get(home))
         .route("/users", get(list_users_handler).post(create_user_handler))
+        .route("/scim/status", get(scim_status_handler))
         .route("/users/invite", post(invite_user_handler))
         .route("/users/{user_id}", put(update_user_handler))
         .route("/users/{user_id}/password", post(set_user_password_handler))
+        .route("/users/{user_id}/password-link", post(create_password_link_handler))
+        .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
+        .route("/users/{user_id}/kind", put(set_user_kind_handler))
+        .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
+        .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
+        .route("/users/{user_id}/sso-link/confirm", post(confirm_sso_link_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
         .route("/jobs", get(list_jobs_handler))
@@ -8007,10 +10551,24 @@ pub fn api_router() -> Router<AppState> {
             get(list_cam_projects).post(create_cam_project),
         )
         .route(
+            "/cam-projects/{id}/events",
+            get(list_cam_project_events).post(create_cam_project_event),
+        )
+        .route(
             "/nc-programs",
             get(list_nc_programs).post(create_nc_program),
         )
+        .route("/nc-programs/{id}", get(get_nc_program))
         .route("/nc-programs/{id}/release", post(release_nc_program))
+        .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
+        .route("/nc-programs/{id}/releases", get(list_nc_program_releases))
+        .route("/nc-programs/{id}/inputs", get(list_nc_program_inputs))
+        .route("/nc-programs/{id}/file", get(download_nc_program_file))
+        .route("/nc-programs/{id}/pulls", get(list_nc_program_pulls))
+        .route(
+            "/nc-programs/{id}/floor-edits",
+            get(list_nc_program_floor_edits).post(create_nc_program_floor_edit),
+        )
         .route(
             "/production-jobs",
             get(list_production_jobs).post(create_production_job),
@@ -8049,6 +10607,10 @@ pub fn api_router() -> Router<AppState> {
             get(flat_pattern_preview),
         )
         .route(
+            "/items/{item_id}/flat-pattern/layers",
+            get(flat_pattern_layers),
+        )
+        .route(
             "/sheet-materials",
             get(list_sheet_materials).post(create_sheet_material_standard),
         )
@@ -8074,7 +10636,47 @@ pub fn api_router() -> Router<AppState> {
             get(download_laser_nest_package),
         )
         .route("/auth/login", post(login))
+        .route("/auth/oidc/config", get(oidc_routes::config))
+        .route("/auth/oidc/start", post(oidc_routes::start))
+        .route("/auth/oidc/callback", get(oidc_routes::callback))
+        .route("/auth/oauth/mail/callback", get(crate::mail_oauth_routes::callback))
+        .route("/auth/oidc/collect", post(oidc_routes::collect))
         .route("/auth/logout", post(logout))
+        .route("/auth/device/start", post(device_start))
+        .route("/auth/device/token", post(device_token))
+        .route("/auth/device/{user_code}", get(device_show))
+        .route("/auth/device/{user_code}/approve", post(device_approve))
+        .route("/auth/device/{user_code}/deny", post(device_deny))
+        .route("/me/tokens", get(my_tokens))
+        .route("/me/tokens/{token_id}", delete(revoke_my_token))
+        .route("/auth/password-link/check", post(password_link_check))
+        .route("/auth/password-link", post(password_link_use))
+}
+
+#[cfg(test)]
+mod password_link_tests {
+    use super::{link_hash, new_link_token, well_formed_link_token};
+
+    #[test]
+    fn a_link_token_is_64_hex_characters_and_only_its_hash_is_kept() {
+        let token = new_link_token();
+        assert!(well_formed_link_token(&token), "{token}");
+        assert_ne!(new_link_token(), token, "each link is new");
+        let hash = link_hash(&token);
+        assert_eq!(hash.len(), 64);
+        assert_ne!(hash, token, "the stored value is not the token");
+        assert_eq!(link_hash(&token), hash, "the same token gives the same hash");
+        assert_ne!(link_hash(&new_link_token()), hash);
+    }
+
+    #[test]
+    fn a_token_that_is_not_64_hex_characters_is_refused_before_any_lookup() {
+        assert!(!well_formed_link_token(""));
+        assert!(!well_formed_link_token(&"a".repeat(63)));
+        assert!(!well_formed_link_token(&"a".repeat(65)));
+        assert!(!well_formed_link_token(&format!("{}g", "a".repeat(63))));
+        assert!(well_formed_link_token(&"0f".repeat(32)));
+    }
 }
 
 #[cfg(test)]
@@ -8111,6 +10713,31 @@ mod tests {
             "not a url",
         ] {
             assert!(parse_onshape_part_studio_url(url).is_err(), "{url}");
+        }
+    }
+
+    /// Company sign-in is listed only when it is configured. Both lists are sorted, have no
+    /// duplicates and always name `events_stream`.
+    #[test]
+    fn capability_features_lists_version_references() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_sign_in_only_when_configured() {
+        let without = super::capability_features(false);
+        let with = super::capability_features(true);
+        assert!(!without.contains(&"company_sign_in"));
+        assert!(with.contains(&"company_sign_in"));
+        assert!(without.contains(&"lease_holders"));
+        for list in [&without, &with] {
+            assert!(list.contains(&"events_stream"));
+            let mut sorted = list.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(&sorted, list, "sorted and unique");
         }
     }
 
@@ -8153,5 +10780,53 @@ mod tests {
         assert_eq!(legacy.latest, None);
         assert!(!legacy.update_available);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod sso_admin_tests {
+    use super::{SignInRefusal, hide_sso_link_fields, sign_in_move, sso_link_state};
+
+    #[test]
+    fn non_admins_do_not_see_the_company_link() {
+        let full = serde_json::json!({
+            "id": "x", "sign_in": "sso", "sso_link": "linked", "sso_link_email": "a@b.c",
+            "sso_link_subject": "s", "sso_link_created_at": "2026-11-30T00:00:00Z"
+        });
+        let mut admin = full.clone();
+        hide_sso_link_fields(&mut admin, true);
+        assert_eq!(admin, full, "an admin sees every field");
+        let mut viewer = full;
+        hide_sso_link_fields(&mut viewer, false);
+        assert_eq!(viewer, serde_json::json!({ "id": "x", "sign_in": "sso" }));
+    }
+
+    #[test]
+    fn sign_in_move_follows_the_rules() {
+        // Moving a staff user to the company sign-in, with SSO on.
+        assert_eq!(sign_in_move("staff", "password", "sso", true), Ok(true));
+        // Already there: nothing changes.
+        assert_eq!(sign_in_move("staff", "sso", "sso", true), Ok(false));
+        // Back to a password is pdm-cli's job, whatever else holds.
+        assert_eq!(sign_in_move("staff", "sso", "password", true), Err(SignInRefusal::Password));
+        assert_eq!(sign_in_move("staff", "sso", "password", false), Err(SignInRefusal::Password));
+        // SSO off refuses a move to sso.
+        assert_eq!(sign_in_move("staff", "password", "sso", false), Err(SignInRefusal::SsoOff));
+        // Outside accounts always use a password.
+        assert_eq!(sign_in_move("outside", "password", "sso", true), Err(SignInRefusal::Outside));
+        // Any other value is refused.
+        assert_eq!(sign_in_move("staff", "password", "saml", true), Err(SignInRefusal::Value));
+        assert_eq!(sign_in_move("staff", "password", "", true), Err(SignInRefusal::Value));
+    }
+
+    #[test]
+    fn sso_link_state_from_identity_rows() {
+        assert_eq!(sso_link_state(&[]), "none");
+        assert_eq!(sso_link_state(&[true]), "linked");
+        assert_eq!(sso_link_state(&[false]), "pending");
+        // A pending row among confirmed ones still shows as pending.
+        assert_eq!(sso_link_state(&[true, false]), "pending");
+        assert_eq!(sso_link_state(&[true, true]), "linked");
     }
 }

@@ -18,6 +18,8 @@ pub struct AppState {
     pub max_upload: u64,
     /// Lock lease length in hours.
     pub lease_hours: i64,
+    /// Days a token made by device sign-in lasts (`PDM_DEVICE_TOKEN_DAYS`, 1 to 3650).
+    pub device_token_days: i64,
     /// When this process started, for uptime reporting.
     pub started_at: Instant,
     /// Latest-release check (refreshed at most once a day by the boot task).
@@ -26,6 +28,28 @@ pub struct AppState {
     pub design_links: DesignLinks,
     /// How long a web sign-in lasts.
     pub sessions: SessionLimits,
+    /// The sign-in throttle rules (see `security`).
+    pub auth: Arc<crate::security::AuthPolicy>,
     /// Passes live change hints to `GET /events/stream` (see `events::spawn_listener`).
     pub events: EventHub,
+    /// The settings key that seals the mail secrets, read once at start (see `secrets`).
+    pub settings_key: crate::secrets::SettingsKey,
+    /// Whether a new mail secret needs a ready settings key, from `PDM_SETTINGS_KEY_REQUIRED`
+    /// (see `secrets::key_required_from_env`). Read once at start.
+    pub settings_key_required: bool,
+    /// The role that may hard-delete a project or an item: `editor` or `admin` (see
+    /// `roles::parse_hard_delete_role`). Read once at start.
+    pub hard_delete_role: &'static str,
+    /// The host's public address from `PDM_PUBLIC_URL`, checked at start (see `public_url`).
+    pub public_url: Option<String>,
+    /// Company sign-in (OpenID Connect): the settings and the provider, when `PDM_OIDC_ISSUER` is
+    /// set (see `oidc_routes`).
+    pub oidc: Option<Arc<crate::oidc_routes::OidcSetup>>,
+    /// Leaver sync (SCIM): the settings, when `PDM_SCIM_TOKEN_FILE`, `PDM_OIDC_ORG` and
+    /// `PDM_OIDC_ISSUER` are set (see `scim`).
+    pub scim: Option<Arc<crate::scim::ScimConfig>>,
+    /// The mail OAuth test switch and its overrides, read once at start (see `mail_oauth`).
+    pub mail_oauth: crate::mail_oauth::MailOAuthEnv,
+    /// The provider handles of the mailbox connections, one per org (see `mail_oauth_routes`).
+    pub mail_oauth_providers: Arc<crate::mail_oauth_routes::MailOAuthProviders>,
 }
