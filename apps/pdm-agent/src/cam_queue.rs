@@ -675,7 +675,7 @@ fn router_out(tools: &PdmTools<'_, '_>, given: Option<&str>) -> Result<String, S
     let name = match given {
         Some(out) => out.to_owned(),
         None => {
-            let ext = tools.program_extension.as_deref().ok_or("set cam.program_extension on this CAM runner")?;
+            let ext = tools.program_extension.as_deref().ok_or("set program_extension in the agent settings of this CAM runner (a top-level key, for example program_extension = \"sbp\")")?;
             format!("program.{}", ext.trim_start_matches('.'))
         }
     };
@@ -1269,6 +1269,34 @@ mod tests {
             let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
             assert_eq!(done.status, "failed");
             assert!(done.last_error.contains("isn't in the PDM"), "{}", done.last_error);
+        });
+    }
+
+    #[test]
+    fn a_router_job_without_a_program_extension_names_the_top_level_key() {
+        let cam_pc = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let router = json!({"nest": "0a1b2c3d-0000-4000-8000-000000000000", "sheet_index": 0, "mount_tool": "m", "inside_tool": "i", "outside_tool": "o"});
+        server
+            .queue_job(SHEET, "cam", &json!({"router": router}))
+            .unwrap();
+        cam_pc_tools(cam_pc.path(), &server, |tools| {
+            let claimed = claim(tools.workspace.server(), &runner_cfg())
+                .unwrap()
+                .unwrap();
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "failed");
+            assert!(
+                done.last_error
+                    .contains("program_extension in the agent settings"),
+                "{}",
+                done.last_error
+            );
+            assert!(
+                !done.last_error.contains("cam.program_extension"),
+                "{}",
+                done.last_error
+            );
         });
     }
 
