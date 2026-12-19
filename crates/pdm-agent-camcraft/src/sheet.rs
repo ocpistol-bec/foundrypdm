@@ -1090,6 +1090,14 @@ impl Features {
 
     /// The answer for an MCP client: each contour with what the model says of it.
     pub fn to_json(&self) -> Value {
+        // The sheet DXF's 0,0 corner is the min corner of the STOCK chain, in CamCraft's job frame.
+        // `from_answer` keeps exactly one STOCK chain. A `Features` built another way may have none;
+        // then the field is null.
+        let origin = self
+            .chains
+            .iter()
+            .find(|c| layer_role(&c.layer) == Role::Stock)
+            .map(|s| s.min);
         let chains: Vec<Value> = self
             .chains
             .iter()
@@ -1102,6 +1110,12 @@ impl Features {
                     _ => ("unknown", Value::Null),
                 };
                 let [w, h] = c.size();
+                let centre = origin.map_or(Value::Null, |o| {
+                    json!([
+                        (c.min[0] + c.max[0]) / 2.0 - o[0],
+                        (c.min[1] + c.max[1]) / 2.0 - o[1]
+                    ])
+                });
                 json!({
                     "id": c.id,
                     "layer": c.layer,
@@ -1109,7 +1123,7 @@ impl Features {
                     "depth": depth,
                     "circle_diameter": c.circle(),
                     "size": [w, h],
-                    "centre_from_sheet_corner": [(c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0],
+                    "centre_from_sheet_corner": centre,
                 })
             })
             .collect();
@@ -3219,6 +3233,27 @@ mod tests {
         p2.operations.push(op(OpKind::Holes, "1/4 Compression", &["sketch_chain:pkisle"], None));
         let err = router_programs(&p2, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
         assert!(err.contains("lies inside pocket contour sketch_chain:pkrect"), "{err}");
+    }
+
+    #[test]
+    fn the_feature_centre_is_measured_from_the_sheet_corner() {
+        let sheet = Sheet {
+            length: 2438.4,
+            width: 1219.2,
+            thickness: 19.0,
+        };
+        let answer = json!({
+            "chains": [
+                chain("s", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("o", "OUTLINE", [-1200.0, -600.0], [-1100.0, -500.0], 4, 400.0),
+            ],
+            "tools": [],
+        });
+        let f = Features::from_answer(&answer, &sheet).unwrap();
+        let j = f.to_json();
+        let c = &j["chains"][0]["centre_from_sheet_corner"];
+        assert!((c[0].as_f64().unwrap() - 69.2).abs() < 1e-9, "{c}");
+        assert!((c[1].as_f64().unwrap() - 59.6).abs() < 1e-9, "{c}");
     }
 
     #[test]
