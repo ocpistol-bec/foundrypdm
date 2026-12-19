@@ -4,6 +4,15 @@ Foundry PDM server. Dates are UTC.
 
 ## Unreleased
 
+### Fixed
+- **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
+  The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
+  into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
+  repository, so the field was greyed out. `PDM_DUTCHMAN_REPO` is now a build argument only
+  (empty = upstream `dutchman-cad/dutchman`, which publishes ARM64 Linux builds), and the
+  System setting decides at runtime. To lock a deployment to a fork, set the variable in the
+  compose environment.
+
 ### Added
 - **Settings: default units for display, export and DXF (mm / inches)** (issue #203). A new
   **Units** section in Settings: the organization's default display unit (what the 3D preview's
