@@ -3873,34 +3873,30 @@ function ncBindLayers(l){
 function ncIsDxf(filename){
   return String(filename || "").split(".").pop().toLowerCase() === "dxf";
 }
-// Candidate sheet-metal parts, with flat-pattern availability + material.
-// Pages through every sheet-metal item (the list endpoint returns at most 200
-// a page). A failed load is reported by the caller, never shown as "no parts".
-// A part has a flat pattern when one is attached, or when its checked-in file
-// is itself a DXF (the server nests that file).
+// A checked-in DXF can nest without a sheet-metal spec. Page both lists
+// independently and show each item once, preferring an attached flat pattern.
 async function loadNestableParts(){
   const d = await api("GET", "/sheet-metal");
-  const specs = d.sheet_metal || [];
-  const byName = {}, dxfFile = {};
-  for (let page = 1; page <= 100; page++){
-    const p = await api("GET", "/items?sheet_metal=true&limit=200&page=" + page);
-    (p.items || []).forEach(it => {
-      byName[it.id] = it.part_number || it.id.slice(0,8);
-      dxfFile[it.id] = ncIsDxf(it.filename);
-    });
-    if (!p.has_more) break;
+  const specs = new Map((d.sheet_metal || []).map(s => [s.item_id, s]));
+  const candidates = new Map();
+  for (const filter of ["sheet_metal=true", "kind=dxf"]){
+    for (let page = 1; ; page++){
+      const p = await api("GET", "/items?" + filter + "&limit=200&page=" + page);
+      for (const it of p.items || []){
+        const spec = specs.get(it.id);
+        const dxf = ncIsDxf(it.filename);
+        if (!spec && !dxf) continue;
+        const attached = !!spec?.flat_pattern_sha;
+        candidates.set(it.id, {
+          id: it.id, name: it.part_number || it.filename || it.id.slice(0,8),
+          hasFlat: attached || dxf, fromDxfFile: !attached && dxf,
+          material: spec?.material || ""
+        });
+      }
+      if (!p.has_more) break;
+    }
   }
-  const seen = {};
-  const cands = specs
-    .filter(s => s.item_id && byName[s.item_id] && !seen[s.item_id])
-    .map(s => {
-      seen[s.item_id] = 1;
-      const attached = !!s.flat_pattern_sha, dxf = !!dxfFile[s.item_id];
-      return { id: s.item_id, name: byName[s.item_id],
-        hasFlat: attached || dxf, fromDxfFile: !attached && dxf, material: s.material || "" };
-    })
-    .sort((a,b) => a.name.localeCompare(b.name));
-  return cands;
+  return [...candidates.values()].sort((a,b) => a.name.localeCompare(b.name));
 }
 
 // ── lengths and units ────────────────────────────────────────────────────
@@ -4291,8 +4287,8 @@ function ncPickerHtml(){
   return "<div class='nc-group'>" +
     "<div class='nc-grouptitle'>Add parts</div>" +
     "<input id='ncSearch' class='nc-search' placeholder='Search parts…' autocomplete='off' aria-label='Search parts'>" +
-    "<div class='nc-picklist' id='ncPickList'>" + (rows || "<div class='dim'>No sheet-metal parts yet. " +
-      "Open a part, choose the Sheet metal tab and Mark as sheet metal.</div>") + "</div>" +
+    "<div class='nc-picklist' id='ncPickList'>" + (rows || "<div class='dim'>No DXF files or sheet-metal parts yet. " +
+      "Check in a DXF or mark a part as sheet metal.</div>") + "</div>" +
     "<div class='row' style='margin-top:8px'><button class='small' id='ncAddSelected'>Add selected</button></div>" +
     "</div>";
 }
@@ -4684,7 +4680,7 @@ async function viewLaserNests(v){
     catch(e){
       v.innerHTML = "<div class='head'><h2>Nesting</h2><div class='grow'></div>" +
         "<button class='small' id='ncBack'>← Back</button></div>" +
-        emptyState("ic-warning", "The sheet-metal parts did not load", e.message,
+        emptyState("ic-warning", "The nesting parts did not load", e.message,
           "<button class='small' id='ncRetry'>Retry</button>");
       $("ncBack").onclick = () => { NC.active = false; go("laser-nests"); };
       $("ncRetry").onclick = () => go("laser-nests");
@@ -4713,7 +4709,7 @@ async function viewLaserNests(v){
     (nests.length
       ? "<div class='card ln-list'>" + nests.map(n => nestRow(n, typeof TASKS !== "undefined" ? TASKS.jobs : null)).join("") + "</div>"
       : emptyState("ic-sheet-metal", "No nests yet",
-          "Create one from sheet-metal parts, or from the Items view."));
+          "Choose DXF files or sheet-metal parts here or in Items."));
   $("ln-disp").onclick = e => {
     const b = e.target.closest("[data-disp]"); if (!b) return;
     localStorage.setItem("pdm_display_unit", b.dataset.disp);
