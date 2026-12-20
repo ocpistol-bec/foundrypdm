@@ -198,7 +198,9 @@ Encrypt it if it leaves your site.
 
 ### 10. Test a restore
 
-Test a restore before you need one, and again from time to time.
+Test a restore before you need one, and again from time to time. The restore script first compares
+each stored file in the backup with its SHA-256 name. If a file does not match, it changes nothing
+and names the file. This step reads every stored file, so it takes longer on a large store.
 
 1. On a second host, or on this host after you remove the volumes, run:
 
@@ -213,6 +215,12 @@ Test a restore before you need one, and again from time to time.
    ```
 
    This saves what is there first, in `db/pre-restore-<time>.dump`.
+
+3. To restore without the files that do not match their names, add `--skip-bad-files`:
+
+   ```
+   sudo bash restore.sh /var/backups/foundrypdm --skip-bad-files
+   ```
 
 The restore script stops the server, restores the newest dump, copies the stored files back and
 starts the server again.
@@ -266,6 +274,8 @@ The first line stops the proxy from trusting a client address sent in `X-Real-IP
    sudo bash backup.sh
    ```
 
+   Write down the dump name that `backup.sh` prints.
+
 4. In `.env`, set `FOUNDRYPDM_IMAGE` to the new image name.
 5. Start the new image:
 
@@ -278,9 +288,22 @@ The first line stops the proxy from trusting a client address sent in `X-Real-IP
 The server updates the database tables when it starts. The proxy finds the new server container
 by itself.
 
-**To roll back, restore the backup.** The database changes go forward only. An older server
-cannot read a newer database. So do not only switch to the old image. Restore the backup from
-before the upgrade, with `restore.sh --replace`, and set `FOUNDRYPDM_IMAGE` to the old image.
+**To roll back, restore the backup from before the upgrade.** The database changes go forward only.
+An older server does not check the database version. It starts on a newer database, and it can
+fail or write wrong data there.
+
+**Caution.** Set the old image in `.env` before you restore. `restore.sh` starts the server with
+the image that `.env` names. A newer image updates the restored database again.
+
+1. In `.env`, set `FOUNDRYPDM_IMAGE` to the old image.
+2. Restore the dump from before the upgrade. Name the dump that you wrote down, and add
+   `--replace`:
+
+   ```
+   sudo bash restore.sh /var/backups/foundrypdm /var/backups/foundrypdm/db/pdm-<time>.dump --replace
+   ```
+
+3. Open `https://<PDM_HOSTNAME>/version`. Check that it shows the old build.
 
 ## Settings key
 
