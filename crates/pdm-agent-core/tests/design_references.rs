@@ -586,7 +586,7 @@ fn a_check_out_on_another_computer_brings_the_linked_files() {
 }
 
 #[test]
-fn a_part_used_two_times_counts_two_and_a_drawing_adds_one() {
+fn a_part_used_two_times_counts_two_and_a_drawing_adds_nothing() {
     let lab = Lab::new();
     let mut ws = lab.ws();
     lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
@@ -598,11 +598,11 @@ fn a_part_used_two_times_counts_two_and_a_drawing_adds_one() {
     assert_eq!(sent.links.len(), 2);
     assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 2)]);
 
-    // Two string links and one drawing source of the bolt: three uses, and a part wins the kind.
+    // Two string links and one drawing source of the bolt: two placements. A part wins the kind, and the drawing adds nothing.
     lab.write("Job/asm2.lk", &lk(&["../Lib/bolt.lk", "../Lib/bolt.lk"], &["../Lib/bolt.lk"], "asm2"));
     ws.add_noting(&p("Job/asm2.lk")).unwrap();
     let sent = lab.server.sent_uses().unwrap();
-    assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 3)]);
+    assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 2)]);
 
     // A drawing alone: one use, and the drawing kind.
     lab.write("Job/dwg.lk", &lk(&[], &["../Lib/bolt.lk"], "dwg"));

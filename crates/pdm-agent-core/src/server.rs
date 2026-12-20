@@ -171,53 +171,60 @@ impl Uses {
     }
 }
 
-/// Each linked version once, in first-seen order, with how many times it appears. Its kind is the
-/// first kind that is not `Drawing`, else `Drawing`: a design that links a part and also draws it
-/// uses it as a part.
+/// Each linked version once, in first-seen order, with its count. Its kind is the first kind that
+/// is not `Drawing`, else `Drawing`: a design that links a part and also draws it uses it as a part.
+/// The count of a part is the number of its links that are not `Drawing` (its placements), so a
+/// drawing of a placed part adds nothing. A version that is only drawn counts its drawing links.
 pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
-    let mut out: Vec<(Link, u32)> = Vec::new();
-    // Version id -> index in `out`, so a long list takes linear time.
+    // Version id -> index in `seen`, so a long list takes linear time.
     let mut at: HashMap<&str, usize> = HashMap::new();
+    // Each version: its kind and first link, then its placements and its drawings.
+    let mut seen: Vec<(Link, u32, u32)> = Vec::new();
     for link in links {
-        match at.get(link.version.as_str()) {
-            Some(&i) => {
-                let (first, n) = &mut out[i];
-                *n += 1;
-                if first.kind == LinkKind::Drawing {
-                    first.kind = link.kind;
-                }
-            }
-            None => {
-                at.insert(link.version.as_str(), out.len());
-                out.push((link.clone(), 1));
-            }
+        let i = *at.entry(link.version.as_str()).or_insert_with(|| {
+            seen.push((link.clone(), 0, 0));
+            seen.len() - 1
+        });
+        let (first, placements, drawings) = &mut seen[i];
+        if first.kind == LinkKind::Drawing {
+            first.kind = link.kind;
+        }
+        if link.kind == LinkKind::Drawing {
+            *drawings = drawings.saturating_add(1);
+        } else {
+            *placements = placements.saturating_add(1);
         }
     }
-    out
+    seen.into_iter()
+        .map(|(link, placed, drawn)| (link, if placed > 0 { placed } else { drawn }))
+        .collect()
 }
 
-/// Each unresolved file once, in first-seen order, with how many times it appears, by name. Its
-/// kind follows the same rule as [`collapse_links`].
+/// Each unresolved file once, in first-seen order, with its count, by name. Its kind and its count
+/// follow the rules of [`collapse_links`].
 pub fn collapse_unresolved(list: &[Unresolved]) -> Vec<(Unresolved, u32)> {
-    let mut out: Vec<(Unresolved, u32)> = Vec::new();
-    // Name -> index in `out`, so a long list takes linear time.
+    // Name -> index in `seen`, so a long list takes linear time.
     let mut at: HashMap<&str, usize> = HashMap::new();
+    // Each name: its kind and first entry, then its placements and its drawings.
+    let mut seen: Vec<(Unresolved, u32, u32)> = Vec::new();
     for entry in list {
-        match at.get(entry.name.as_str()) {
-            Some(&i) => {
-                let (first, n) = &mut out[i];
-                *n += 1;
-                if first.kind == LinkKind::Drawing {
-                    first.kind = entry.kind;
-                }
-            }
-            None => {
-                at.insert(entry.name.as_str(), out.len());
-                out.push((entry.clone(), 1));
-            }
+        let i = *at.entry(entry.name.as_str()).or_insert_with(|| {
+            seen.push((entry.clone(), 0, 0));
+            seen.len() - 1
+        });
+        let (first, placements, drawings) = &mut seen[i];
+        if first.kind == LinkKind::Drawing {
+            first.kind = entry.kind;
+        }
+        if entry.kind == LinkKind::Drawing {
+            *drawings = drawings.saturating_add(1);
+        } else {
+            *placements = placements.saturating_add(1);
         }
     }
-    out
+    seen.into_iter()
+        .map(|(entry, placed, drawn)| (entry, if placed > 0 { placed } else { drawn }))
+        .collect()
 }
 
 /// One kept version of an item.
@@ -1915,8 +1922,9 @@ mod tests {
             lk("i", "c", LinkKind::Drawing),
             lk("i", "c", LinkKind::Drawing),
         ]);
-        // a: a drawing, then a model, so a model. b keeps its assembly kind. c is drawn only.
-        assert_eq!(got, vec![(lk("i", "a", LinkKind::Model), 3), (lk("i", "b", LinkKind::Assembly), 2), (lk("i", "c", LinkKind::Drawing), 2)]);
+        // a: a drawing, then a model, then an assembly: a model, placed 2 times. The drawing adds nothing.
+        // b keeps its assembly kind and its one placement. c is drawn only, 2 times.
+        assert_eq!(got, vec![(lk("i", "a", LinkKind::Model), 2), (lk("i", "b", LinkKind::Assembly), 1), (lk("i", "c", LinkKind::Drawing), 2)]);
         assert!(collapse_links(&[]).is_empty());
     }
 
@@ -1924,7 +1932,16 @@ mod tests {
     fn unresolved_names_collapse_by_name_with_the_same_kind_rule() {
         let u = |name: &str, kind| Unresolved { name: name.into(), kind };
         let got = collapse_unresolved(&[u("x.dxf", LinkKind::Drawing), u("y.dxf", LinkKind::Model), u("x.dxf", LinkKind::Model)]);
-        assert_eq!(got, vec![(u("x.dxf", LinkKind::Model), 2), (u("y.dxf", LinkKind::Model), 1)]);
+        assert_eq!(got, vec![(u("x.dxf", LinkKind::Model), 1), (u("y.dxf", LinkKind::Model), 1)]);
+    }
+
+    #[test]
+    fn a_drawing_of_a_placed_part_adds_nothing_to_its_count() {
+        // Two placements and a drawing: 2. The drawing first: still a model, still 2.
+        assert_eq!(collapse_links(&[lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Drawing)]), vec![(lk("i", "a", LinkKind::Model), 2)]);
+        assert_eq!(collapse_links(&[lk("i", "a", LinkKind::Drawing), lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Model)]), vec![(lk("i", "a", LinkKind::Model), 2)]);
+        let u = |name: &str, kind| Unresolved { name: name.into(), kind };
+        assert_eq!(collapse_unresolved(&[u("n.sc", LinkKind::Model), u("n.sc", LinkKind::Drawing), u("n.sc", LinkKind::Model)]), vec![(u("n.sc", LinkKind::Model), 2)]);
     }
 
     #[test]
