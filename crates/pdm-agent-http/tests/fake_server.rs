@@ -225,7 +225,7 @@ fn an_added_item_sends_its_links_as_references() {
 }
 
 /// Uses with a Drawing and a Model of PART_A, a Drawing of PART_B, and two unresolved names (`x`
-/// twice): the kinds and counts the check-in must send.
+/// twice): the kinds and counts the check-in must send. The drawing of PART_A adds nothing to its count.
 fn mixed_uses() -> Uses {
     Uses {
         links: vec![
@@ -250,7 +250,7 @@ fn a_check_in_sends_collapsed_references_and_unresolved_names_with_kinds() {
     let body = bodies.lock().unwrap()[0].clone();
     assert_eq!(
         body["references"],
-        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 2, "kind": "model" }, { "version_id": PART_B_V, "occurrences": 1, "kind": "drawing" }]),
+        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 1, "kind": "model" }, { "version_id": PART_B_V, "occurrences": 1, "kind": "drawing" }]),
         "{body}"
     );
     assert_eq!(

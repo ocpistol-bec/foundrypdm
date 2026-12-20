@@ -527,6 +527,8 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   workstation?, session?, keep_lease?, references?, unresolved_references? }` → `{ version, lock }`.
   `references` lists the versions that the new version uses: `[{ version_id, occurrences?, kind? }]`. `occurrences`
   is from 1 to 1000000 and defaults to 1. `kind` is `model`, `assembly` or `drawing` and defaults to `model`.
+  For a `model` or `assembly` reference, `occurrences` is the number of placements. For a `drawing` reference,
+  it is the number of drawings that draw the version.
   Each `version_id` must be an existing version of the organization, else `422`. A version given twice, a count
   out of range, an unknown kind or more than 5000 references also give `422`. The references are stored with
   the new version. A check-in that names none stores none.
