@@ -19,8 +19,9 @@ mod send;
 mod worker;
 
 pub use message::{
-    Answer, MESSAGE_KINDS, Outcome, SignError, TEST_MESSAGE_TYPE, backoff, check_url, error_text,
-    message_body, message_kind, outcome, sign, status_code, url_for_audit,
+    Answer, MESSAGE_KINDS, Outcome, PRESETS, SignError, TEST_MESSAGE_TYPE, backoff, chat_body,
+    chat_text, check_preset, check_url, error_text, message_body, message_kind, outcome, sign,
+    status_code, url_for_audit,
 };
 pub use send::{Outgoing, Sender};
 pub use worker::{SecretOpener, Settings, Worker, process_outbox};

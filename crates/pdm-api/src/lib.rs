@@ -23,6 +23,7 @@ mod branding;
 mod design_link;
 mod error;
 mod events;
+mod handoff;
 mod mail;
 mod mail_oauth;
 mod mail_oauth_routes;

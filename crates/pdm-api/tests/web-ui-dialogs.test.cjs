@@ -283,9 +283,9 @@ test("repeated errors are not stacked twice and at most three stay", () => {
 
 // ── item action menus ────────────────────────────────────────────────────
 function menuCtx(role, extra){
-  return loadFunctions(["itemMenuEntries", "canHardDelete", "webEditorFor", "toolOn"], Object.assign({
+  return loadFunctions(["itemMenuEntries", "openHandoff", "canHardDelete", "webEditorFor", "toolOn"], Object.assign({
     isRole: min => ({ viewer:0, editor:1, admin:2 })[role] >= ({ viewer:0, editor:1, admin:2 })[min],
-    ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
+    ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me", myId: () => "u1",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
     // TOOLS null = the server has not answered yet: every tool stays offered.
     TOOLS: null,
@@ -337,6 +337,24 @@ test("editors get one list for both menus, with honest labels and the archived s
   const onPage = menuCtx("editor", { ROUTE:{ name:"detail" }, DETAIL:{ id:"i1" } }).itemMenuEntries(item());
   assert(!labels(onPage).some(l => /^Open /.test(l)), "the item page's own header covers open, upload and release");
   assert.equal(onPage.at(-1).danger, true);
+});
+
+test("a checked-out item offers a handoff request, and the holder can answer one", () => {
+  const ed = menuCtx("editor");
+  // Someone else holds the check-out and nobody asked yet: the ask is offered.
+  const held = labels(ed.itemMenuEntries(item({ locked_by: "Ana" })));
+  assert.ok(held.includes("Request handoff…"), held);
+  // The holder answers an open request instead of asking again.
+  const open = { id: "h1", status: "open", holder_id: "u1", requested_by: "u2" };
+  const mine = labels(ed.itemMenuEntries(item({ locked_by: "Me" }), [open]));
+  assert.ok(mine.includes("Handoff request — answer…"), mine);
+  assert(!mine.includes("Request handoff…"));
+  // Someone else's open request: no ask (the banner on the item page carries it).
+  const asked = labels(ed.itemMenuEntries(item({ locked_by: "Ana" }), [open]));
+  assert(!asked.includes("Request handoff…"), asked);
+  // A viewer may ask too: the request is not an edit.
+  const viewer = labels(menuCtx("viewer").itemMenuEntries(item({ locked_by: "Ana" })));
+  assert.ok(viewer.includes("Request handoff…"), viewer);
 });
 
 test("archive reads the real state when the caller has no row, and offers Undo", async () => {

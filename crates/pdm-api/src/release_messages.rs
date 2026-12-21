@@ -25,6 +25,9 @@ pub struct CreateEndpointReq {
     pub url: String,
     pub kinds: Vec<String>,
     pub enabled: Option<bool>,
+    /// The chat preset: absent, null, "" or "none" sends the signed JSON envelope; "slack",
+    /// "discord" and "teams" send the chat service's own incoming-webhook message.
+    pub preset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +35,7 @@ pub struct UpdateEndpointReq {
     pub url: Option<String>,
     pub kinds: Option<Vec<String>>,
     pub enabled: Option<bool>,
+    pub preset: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +143,7 @@ fn endpoint_json(e: &pdm_db::ReleaseEndpoint, key: &SettingsKey) -> Value {
         "kinds": e.kinds,
         "enabled": e.enabled,
         "secret_state": secret_state(key, e.org_id, &e.secret),
+        "preset": e.preset,
         "created_at": e.created_at,
         "updated_at": e.updated_at,
     })
@@ -208,6 +213,7 @@ pub async fn create_endpoint(
     let org = require_org(&authed);
     let url = clean_url(&body.url, state.release_messages.allow_http)?;
     let kinds = clean_kinds(&body.kinds)?;
+    let preset = pdm_erp::check_preset(body.preset.as_deref()).map_err(PdmError::BadRequest)?;
     let enabled = body.enabled.unwrap_or(true);
     let secret = new_secret()?;
     let stored = store_secret(
@@ -223,6 +229,7 @@ pub async fn create_endpoint(
         &kinds,
         enabled,
         &stored,
+        &preset,
         Some(admin.id),
     )
     .await?;
@@ -234,7 +241,12 @@ pub async fn create_endpoint(
         "release_endpoint.created",
         "release_endpoint",
         Some(endpoint.id),
-        Some(json!({ "url": pdm_erp::url_for_audit(&url), "kinds": kinds, "enabled": enabled })),
+        Some(json!({
+            "url": pdm_erp::url_for_audit(&url),
+            "kinds": kinds,
+            "enabled": enabled,
+            "preset": preset,
+        })),
     )
     .await?;
     Ok(Json(json!({
@@ -243,8 +255,8 @@ pub async fn create_endpoint(
     })))
 }
 
-/// PATCH /release-messages/endpoints/{endpoint_id}: change the URL, the kinds or the switch. Org
-/// admin. Audited as `release_endpoint.updated`.
+/// PATCH /release-messages/endpoints/{endpoint_id}: change the URL, the kinds, the switch or the
+/// preset. Org admin. Audited as `release_endpoint.updated`.
 pub async fn update_endpoint(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -253,7 +265,11 @@ pub async fn update_endpoint(
 ) -> Result<Json<Value>, AppError> {
     let admin = require_admin(&authed)?;
     let org = require_org(&authed);
-    if body.url.is_none() && body.kinds.is_none() && body.enabled.is_none() {
+    if body.url.is_none()
+        && body.kinds.is_none()
+        && body.enabled.is_none()
+        && body.preset.is_none()
+    {
         return Err(AppError(PdmError::BadRequest("nothing to change".into())));
     }
     let url = body
@@ -262,6 +278,14 @@ pub async fn update_endpoint(
         .map(|url| clean_url(url, state.release_messages.allow_http))
         .transpose()?;
     let kinds = body.kinds.as_deref().map(clean_kinds).transpose()?;
+    // An absent field keeps the preset; null or "" clears it; a name sets it.
+    let preset = match body.preset {
+        Some(inner) => Some(
+            pdm_erp::check_preset(inner.as_deref())
+                .map_err(PdmError::BadRequest)?,
+        ),
+        None => None,
+    };
     let endpoint = pdm_db::update_release_endpoint(
         &state.pool,
         org,
@@ -269,6 +293,7 @@ pub async fn update_endpoint(
         url.as_deref(),
         kinds.as_deref(),
         body.enabled,
+        preset.as_deref(),
     )
     .await?
     .ok_or_else(|| endpoint_not_found(endpoint_id))?;
@@ -284,6 +309,7 @@ pub async fn update_endpoint(
             "url": pdm_erp::url_for_audit(&endpoint.url),
             "kinds": endpoint.kinds,
             "enabled": endpoint.enabled,
+            "preset": endpoint.preset,
         })),
     )
     .await?;
@@ -379,12 +405,12 @@ pub async fn test_endpoint(
         )
     })?;
     let id = Uuid::new_v4();
-    let body = pdm_erp::message_body(
-        id,
-        pdm_erp::TEST_MESSAGE_TYPE,
-        Utc::now(),
-        json!({ "endpoint_id": endpoint.id }),
-    );
+    let data = json!({ "endpoint_id": endpoint.id });
+    // An endpoint with a chat preset gets the test in its own format, like its real messages.
+    let body = match pdm_erp::chat_body(&endpoint.preset, pdm_erp::TEST_MESSAGE_TYPE, &data) {
+        Some(body) => body,
+        None => pdm_erp::message_body(id, pdm_erp::TEST_MESSAGE_TYPE, Utc::now(), data),
+    };
     let sender = pdm_erp::Sender::new(state.release_messages.allow_http)?;
     let answer = sender
         .send(
@@ -600,6 +626,7 @@ mod tests {
             kinds: vec!["release.published".into()],
             enabled: true,
             secret: "whsec_abc".into(),
+            preset: String::new(),
             created_by: None,
             created_at: now,
             updated_at: now,

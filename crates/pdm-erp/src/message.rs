@@ -11,7 +11,19 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 /// The message kinds an endpoint can select, in the order used everywhere.
-pub const MESSAGE_KINDS: [&str; 3] = ["release.published", "release.superseded", "item.obsoleted"];
+pub const MESSAGE_KINDS: [&str; 6] = [
+    "release.published",
+    "release.superseded",
+    "item.obsoleted",
+    "item.checked_in",
+    "checkout.handoff_requested",
+    "approval.requested",
+];
+
+/// The chat presets an endpoint can pick, besides the signed JSON envelope (""). A preset sends
+/// the chat service's own incoming-webhook message instead: Slack and Teams take `text`, Discord
+/// takes `content`. The signature covers those bytes.
+pub const PRESETS: [&str; 4] = ["", "slack", "discord", "teams"];
 
 /// The type of the test message. An endpoint cannot select it.
 pub const TEST_MESSAGE_TYPE: &str = "endpoint.test";
@@ -35,7 +47,26 @@ pub fn message_kind(outbox_kind: &str, payload: &Value) -> Option<&'static str> 
         {
             Some("item.obsoleted")
         }
+        "item.checked_in" => Some("item.checked_in"),
+        "checkout.handoff_requested" => Some("checkout.handoff_requested"),
+        "approval.requested" => Some("approval.requested"),
         _ => None,
+    }
+}
+
+/// The preset of an endpoint, from what the API received: `None`, an empty string or `"none"` give
+/// `""` (the signed JSON envelope). An unknown preset is an error naming the accepted ones.
+pub fn check_preset(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(String::new());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    match PRESETS.contains(&lowered.as_str()) {
+        true => Ok(lowered),
+        false => Err(format!(
+            "the preset must be empty, slack, discord or teams, not {trimmed:?}"
+        )),
     }
 }
 
@@ -194,6 +225,83 @@ pub fn message_body(
     .to_string()
 }
 
+/// One line of human-readable text for a chat preset, per message kind. A field the data does not
+/// hold gives empty text, so a message never fails over a missing field.
+pub fn chat_text(kind: &str, data: &Value) -> String {
+    let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let part = text("part_number");
+    let what = if part.is_empty() { "an item" } else { part.as_str() };
+    let label = |release: &Value| {
+        release
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    match kind {
+        TEST_MESSAGE_TYPE => "✅ Test message from Foundry PDM. Your endpoint works.".to_string(),
+        "release.published" => {
+            let rev = label(data.get("release").unwrap_or(data));
+            format!("✅ Released: {what} {rev}").trim_end().to_string()
+        }
+        "release.superseded" => {
+            let rev = label(data.get("release").unwrap_or(data));
+            format!("♻️ Superseded: {what} {rev}").trim_end().to_string()
+        }
+        "item.obsoleted" => format!("🚫 Obsolete: {what}"),
+        "item.checked_in" => {
+            let mut out = format!("📥 Checked in: {what}");
+            let version = data
+                .get("version")
+                .and_then(Value::as_i64)
+                .map(|v| format!("V{v}"));
+            let revision = data
+                .get("revision")
+                .and_then(Value::as_i64)
+                .map(|r| format!("R{r}"));
+            let versions: Vec<String> = [version, revision].into_iter().flatten().collect();
+            if !versions.is_empty() {
+                out.push_str(&format!(" ({})", versions.join(" - ")));
+            }
+            let who = text("user_name");
+            if !who.is_empty() {
+                out.push_str(&format!(" by {who}"));
+            }
+            let msg = text("commit_message");
+            if !msg.is_empty() {
+                out.push_str(&format!(" — {msg}"));
+            }
+            out
+        }
+        "checkout.handoff_requested" => {
+            let mut out = format!("🤝 Handoff requested for {what}");
+            let who = text("requested_by_name");
+            if !who.is_empty() {
+                out.push_str(&format!(" by {who}"));
+            }
+            let msg = text("message");
+            if !msg.is_empty() {
+                out.push_str(&format!(": {msg}"));
+            }
+            out
+        }
+        "approval.requested" => format!("🔐 Approval needed: {what}"),
+        _ => format!("Foundry PDM: {kind}"),
+    }
+}
+
+/// The body of a delivery for a chat preset: the chat service's own incoming-webhook message
+/// (Slack and Teams take `text`, Discord takes `content`). `None` for "" — the signed JSON
+/// envelope. The signature covers these bytes.
+pub fn chat_body(preset: &str, kind: &str, data: &Value) -> Option<String> {
+    let text = chat_text(kind, data);
+    match preset {
+        "slack" | "teams" => Some(json!({ "text": text }).to_string()),
+        "discord" => Some(json!({ "content": text }).to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -291,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn message_kind_maps_the_three_rows() {
+    fn message_kind_maps_the_six_rows() {
         let empty = json!({});
         assert_eq!(
             message_kind("item.released", &empty),
@@ -309,9 +417,81 @@ mod tests {
         let released = json!({ "to": "released" });
         assert_eq!(message_kind("item.lifecycle_transitioned", &released), None);
         assert_eq!(message_kind("item.lifecycle_transitioned", &empty), None);
-        assert_eq!(message_kind("approval.requested", &empty), None);
+        assert_eq!(
+            message_kind("item.checked_in", &empty),
+            Some("item.checked_in")
+        );
+        assert_eq!(
+            message_kind("checkout.handoff_requested", &empty),
+            Some("checkout.handoff_requested")
+        );
+        assert_eq!(
+            message_kind("approval.requested", &empty),
+            Some("approval.requested")
+        );
         assert_eq!(message_kind("approval.decided", &empty), None);
         assert_eq!(message_kind("unknown.kind", &empty), None);
+    }
+
+    #[test]
+    fn check_preset_normalizes_and_refuses() {
+        assert_eq!(check_preset(None).unwrap(), "");
+        assert_eq!(check_preset(Some("")).unwrap(), "");
+        assert_eq!(check_preset(Some("none")).unwrap(), "");
+        assert_eq!(check_preset(Some("NONE")).unwrap(), "");
+        assert_eq!(check_preset(Some(" slack ")).unwrap(), "slack");
+        assert_eq!(check_preset(Some("Discord")).unwrap(), "discord");
+        assert_eq!(check_preset(Some("teams")).unwrap(), "teams");
+        let e = check_preset(Some("matrix")).expect_err("refused");
+        assert!(e.contains("slack, discord or teams"), "{e}");
+    }
+
+    #[test]
+    fn chat_text_names_the_item_and_the_event() {
+        let data = json!({
+            "part_number": "BRK-01",
+            "release": { "label": "A" },
+            "requested_by_name": "Ana",
+            "message": "I need it today",
+            "version": 2,
+            "revision": 3,
+            "user_name": "Bo",
+            "commit_message": "fixed the flange",
+        });
+        assert_eq!(chat_text("release.published", &data), "✅ Released: BRK-01 A");
+        assert_eq!(chat_text("release.superseded", &data), "♻️ Superseded: BRK-01 A");
+        assert_eq!(chat_text("item.obsoleted", &data), "🚫 Obsolete: BRK-01");
+        assert_eq!(
+            chat_text("item.checked_in", &data),
+            "📥 Checked in: BRK-01 (V2 - R3) by Bo — fixed the flange"
+        );
+        assert_eq!(
+            chat_text("checkout.handoff_requested", &data),
+            "🤝 Handoff requested for BRK-01 by Ana: I need it today"
+        );
+        assert_eq!(chat_text("approval.requested", &data), "🔐 Approval needed: BRK-01");
+        // No part number: the text still reads.
+        let bare = json!({});
+        assert_eq!(chat_text("item.obsoleted", &bare), "🚫 Obsolete: an item");
+        assert_eq!(chat_text("unknown.kind", &bare), "Foundry PDM: unknown.kind");
+    }
+
+    #[test]
+    fn chat_body_follows_the_preset() {
+        let data = json!({ "part_number": "BRK-01" });
+        assert_eq!(chat_body("", "item.obsoleted", &data), None);
+        assert_eq!(
+            chat_body("slack", "item.obsoleted", &data).unwrap(),
+            r#"{"text":"🚫 Obsolete: BRK-01"}"#
+        );
+        assert_eq!(
+            chat_body("teams", "item.obsoleted", &data).unwrap(),
+            r#"{"text":"🚫 Obsolete: BRK-01"}"#
+        );
+        assert_eq!(
+            chat_body("discord", "item.obsoleted", &data).unwrap(),
+            r#"{"content":"🚫 Obsolete: BRK-01"}"#
+        );
     }
 
     #[test]

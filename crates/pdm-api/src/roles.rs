@@ -116,6 +116,12 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     // to viewers, because approvers are often viewers. Undoing a checkout needs the editor role.
     ("POST", "/items/{item_id}/comments", Viewer),
     ("DELETE", "/items/{item_id}/checkout", Editor),
+    // Handoff requests (issue #189): any signed-in caller may ask the holder to hand a
+    // checked-out item over. The handlers check beyond this who may answer (the holder) or cancel
+    // (the requester).
+    ("POST", "/items/{item_id}/handoff", Viewer),
+    ("POST", "/items/{item_id}/handoffs/{request_id}/reply", Viewer),
+    ("DELETE", "/items/{item_id}/handoffs/{request_id}", Viewer),
     // Projects and folders. Deleting a project is an editor action, as the handler checks.
     ("POST", "/projects", Editor),
     ("PATCH", "/projects/{project_id}", Editor),

@@ -2515,6 +2515,8 @@ function kpiStrip(k){
 function feedIcon(action){
   const m = {
     "item.checkin":"ic-lock", "item.checkout":"ic-lock", "item.undo_checkout":"ic-lock",
+    "item.handoff_requested":"ic-bell", "item.handoff_answered":"ic-lock",
+    "item.handoff_cancelled":"ic-lock",
     "item.release":"ic-revision", "item.released":"ic-revision",
     "item.release_requested":"ic-approval", "item.lifecycle_transitioned":"ic-revision",
     "approval.requested":"ic-approval", "approval.decided":"ic-approval",
@@ -2548,6 +2550,9 @@ const EVENT_LABELS = {
   "item.created":"created {t}", "item.updated":"updated {t}",
   "item.checkin":"checked in {t}", "item.checkout":"checked out {t}",
   "item.undo_checkout":"ended the lock on {t}",
+  "item.handoff_requested":"asked for a handoff of {t}",
+  "item.handoff_answered":"answered the handoff request for {t}",
+  "item.handoff_cancelled":"cancelled the handoff request for {t}",
   "item.restored":"restored {t} from history",
   "item.release":"released {t}", "item.released":"released {t}",
   "item.release_requested":"requested release of {t}",
@@ -3126,8 +3131,9 @@ async function menuItem(id){
 // Hard delete of a project or an item needs the role the server names (PDM_HARD_DELETE_ROLE).
 function canHardDelete(){ return isRole((ME && ME.hard_delete_role) || "editor"); }
 // Filtered by role (viewers browse and download; editors change) and by state. On the item's own
-// page the header already offers opening, uploading and releasing.
-function itemMenuEntries(it){
+// page the header already offers opening, uploading and releasing. `handoffs` is the item's open
+// handoff request, when the caller loaded it (issue #189).
+function itemMenuEntries(it, handoffs){
   const ed = isRole("editor"), pid = it._project_id || it.project_id || ROUTE.pid;
   const onPage = ROUTE.name === "detail" && DETAIL.id === it.id;
   const entries = [];
@@ -3143,6 +3149,13 @@ function itemMenuEntries(it){
     entries.push({ label:"Import to SolidCraft (Dutchman)", act: () => importItemHead(it) });
   if (it.locked_by && it.locked_by === myName()) entries.push({ label:"Undo checkout", act: () => doUndo(it.id, it) });
   else if (ed && !it.locked_by && !it.archived_at) entries.push({ label:"Check out", act: () => doCheckout(it.id, it) });
+  // Handoff requests (issue #189): someone else holds the check-out and nobody asked yet; or you
+  // hold it and a request waits for your answer.
+  const handoff = openHandoff(handoffs);
+  if (it.locked_by && it.locked_by === myName() && handoff && handoff.holder_id === myId())
+    entries.push({ label:"Handoff request — answer…", act: () => doHandoffReply(handoff) });
+  else if (it.locked_by && it.locked_by !== myName() && !handoff)
+    entries.push({ label:"Request handoff…", act: () => doHandoffRequest(it) });
   if (ed && !onPage && !it.archived_at) entries.push({ label:"Open to check in a new version", act: () => openDetail(it.id) });
   if (!ed) return entries;
   entries.push("sep");
@@ -3190,9 +3203,9 @@ function showMenu(m, entries, trigger, place){
   };
   if (btns.length) btns[0].focus();
 }
-function showCtxMenu(x, y, it, trigger){
+function showCtxMenu(x, y, it, trigger, handoffs){
   hideKebab();
-  showMenu($("ctxmenu"), itemMenuEntries(it), trigger || document.activeElement, m => {
+  showMenu($("ctxmenu"), itemMenuEntries(it, handoffs), trigger || document.activeElement, m => {
     const r = m.getBoundingClientRect();
     m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 8)) + "px";
     m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 8)) + "px";
@@ -3213,10 +3226,13 @@ document.addEventListener("contextmenu", async e => {
   if (!$("ctxmenu").classList.contains("hidden")) return;
   e.preventDefault();
   const x = e.clientX, y = e.clientY, kb = tr.querySelector("button.kebab-btn"), seq = MENU_SEQ.n;
-  let it;
-  try { it = await menuItem(tr.dataset.id); }
+  let it, handoffs;
+  try {
+    // The handoff requests load with the item, so the menu can offer the holder's answer (issue #189).
+    [it, handoffs] = await Promise.all([menuItem(tr.dataset.id), handoffsOf(tr.dataset.id)]);
+  }
   catch(err){ toast("Could not load the item's actions: " + err.message, "err"); return; }
-  if (seq === MENU_SEQ.n && tr.isConnected) showCtxMenu(x, y, it, kb);
+  if (seq === MENU_SEQ.n && tr.isConnected) showCtxMenu(x, y, it, kb, handoffs);
 });
 
 // ── kebab (⋮) menu: the item actions above, or edit / archive / delete for projects ──
@@ -3237,11 +3253,14 @@ async function openKebabMenu(ev, id, kind){
     ];
   } else {
     const seq = MENU_SEQ.n;
-    let it;
-    try { it = await menuItem(id); }
+    let it, handoffs;
+    try {
+      // The handoff requests load with the item, so the menu can offer the holder's answer (issue #189).
+      [it, handoffs] = await Promise.all([menuItem(id), handoffsOf(id)]);
+    }
     catch(e){ toast("Could not load the item's actions: " + e.message, "err"); return; }
     if (seq !== MENU_SEQ.n || !trigger.isConnected) return;   // closed or left meanwhile
-    entries = itemMenuEntries(it);
+    entries = itemMenuEntries(it, handoffs);
   }
   showMenu(m, entries, trigger, menu => {
     const r = trigger.getBoundingClientRect();
@@ -3534,12 +3553,16 @@ async function takeOverLease(itemId, lock){
   toast("Lease taken over from " + ws, "ok");
   CUR_RELOAD && CUR_RELOAD();
 }
-// An admin ends another user's lease. The dialog asks first and names the holder.
+// An admin ends another user's lease. The dialog asks first and names the holder; the reason goes
+// into the audit log (the server requires it for this case).
 async function releaseLease(itemId, lock){
   const who = lockName(lock) || "another user";
-  const ok = await openModal("Release the lease held by " + who + "?", [],
-    { label: "Release lease", danger: true, busyLabel: "Releasing…", onSubmit: async () => {
-      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() + "&force=true");
+  const ok = await openModal("Release the lease held by " + who + "?", [
+    { id:"reason", label:"Reason (goes into the audit log)", required:true,
+      placeholder:"e.g. the holder is on leave, the part is needed now" }
+  ], { label: "Release lease", danger: true, busyLabel: "Releasing…", onSubmit: async f => {
+      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() +
+        "&force=true&reason=" + encodeURIComponent(f.reason));
       return true; } },
     "<p class='modal-note'>Unsaved work on their computer is not checked in.</p>");
   if (!ok) return;
@@ -3559,6 +3582,83 @@ async function doUndo(id, item){
   finally { doUndo.busy.delete(id); }
 }
 doUndo.busy = new Set();
+
+// ── handoff requests (issue #189) ─────────────────────────────────────────
+// Ask the holder of a check-out to hand the item over. The holder sees the request on the item
+// page, by mail, and as a live hint; they answer it, check in, or end the lock instead. The
+// request also goes out as a webhook message to the organization's endpoints.
+async function handoffsOf(id){
+  try { return (await api("GET", "/items/" + id + "/handoffs")).requests || []; }
+  catch(e){ return []; }
+}
+// The open request of a list of handoff requests, or null. An item has at most one open request.
+function openHandoff(requests){
+  return (requests || []).find(r => r.status === "open") || null;
+}
+// "Request handoff…": a message for the holder, then the request. The server refuses a second
+// open request for the item, so the dialog shows the refusal as it is.
+async function doHandoffRequest(it){
+  const pn = (it && it.part_number) || "the item";
+  const f = await openModal("Request a handoff of " + pn, [
+    { id:"msg", label:"Message for the holder", type:"textarea", placeholder:"Why do you need it? (optional)" }
+  ], { label:"Send request", busyLabel:"Sending…", onSubmit: async vals => {
+    return await api("POST", "/items/" + it.id + "/handoff", { message: vals.msg || "" });
+  } });
+  if (!f) return;
+  toast("Handoff requested. The holder is notified in the portal" +
+    (f.emailed ? " and by mail" : "") + ".", "ok", 8000);
+  CUR_RELOAD && CUR_RELOAD();
+}
+// "Answer…": the holder replies to an open request.
+async function doHandoffReply(request){
+  const f = await openModal("Handoff request from " + request.requested_by_name, [
+    { id:"answer", label:"Your answer", type:"textarea", required:true,
+      placeholder:"e.g. I'll check it in within the hour" }
+  ], { label:"Send answer", busyLabel:"Sending…", onSubmit: async vals => {
+    return await api("POST", "/items/" + request.item_id + "/handoffs/" + request.id + "/reply",
+      { answer: vals.answer });
+  } },
+  "<div class='modal-note'>Their message: " +
+    (request.message ? esc(request.message) : "—") + "</div>");
+  if (!f) return;
+  toast("Answer sent", "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
+// The requester withdraws their own open request.
+async function doHandoffCancel(request){
+  const done = await openModal("Cancel the handoff request?", [],
+    { label:"Cancel request", danger:true, busyLabel:"Cancelling…", onSubmit: async () => {
+      await api("DELETE", "/items/" + request.item_id + "/handoffs/" + request.id);
+      return true;
+    } });
+  if (!done) return;
+  toast("Handoff request cancelled", "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
+// The open handoff requests of the item, as a banner on the item page: the holder answers, the
+// requester can cancel, anyone else sees the ask. "" when there is none.
+function handoffBannerHtml(requests){
+  const r = openHandoff(requests);
+  if (!r) return "";
+  let msg = "🤝 " + esc(r.requested_by_name) + " asked for a handoff of this item";
+  if (r.message) msg += ": “" + esc(r.message) + "”";
+  let buttons = "";
+  if (r.holder_id === myId()) buttons = "<button class='small' id='dhandoff-reply'>Answer…</button>";
+  else if (r.requested_by === myId())
+    buttons = "<button class='small' id='dhandoff-cancel'>Cancel request</button>";
+  return "<div class='banner' role='status' style='margin-bottom:8px'>" +
+    "<span style='flex:1 1 16rem'>" + msg + "</span>" + buttons + "</div>";
+}
+// The holder of a new handoff request is told, wherever they are in the app. The live hint does
+// not name the holder, so the item's open requests are read to find out. Anyone else gets nothing.
+async function notifyHandoff(itemId){
+  const requests = await handoffsOf(itemId);
+  const r = openHandoff(requests);
+  if (!r || r.holder_id !== myId()) return;
+  toast("🤝 " + r.requested_by_name + " asked you for a handoff of " +
+    (r.part_number || itemId) + ".", "ok",
+    { ms: 12000, action: { label: "Open", run: () => openDetail(itemId) } });
+}
 async function saveVersionBlob(v, fallbackName){
   const buf = await api("GET", "/versions/" + v.id + "/blob");
   const a = document.createElement("a");
@@ -9396,7 +9496,19 @@ function rmKindName(kind){
     case "release.published": return "Release published";
     case "release.superseded": return "Release superseded";
     case "item.obsoleted": return "Item obsolete";
+    case "item.checked_in": return "Check-in";
+    case "checkout.handoff_requested": return "Handoff requested";
+    case "approval.requested": return "Approval needed";
     default: return esc(kind);
+  }
+}
+// The message format of an endpoint: the signed JSON envelope, or a chat service's own message.
+function rmPresetName(preset){
+  switch (preset){
+    case "slack": return "Slack";
+    case "discord": return "Discord";
+    case "teams": return "Teams";
+    default: return "Signed JSON";
   }
 }
 function rmSecretName(state){
@@ -9427,6 +9539,7 @@ function releaseMessagesHTML(rm){
   const epRows = eps.map(ep =>
     "<tr><td>" + esc(ep.url) + "</td>" +
     "<td>" + (ep.kinds || []).map(rmKindName).join(", ") + "</td>" +
+    "<td>" + rmPresetName(ep.preset) + "</td>" +
     "<td>" + (ep.enabled ? "On" : "Off") + "</td>" +
     "<td>" + rmSecretName(ep.secret_state) + "</td>" +
     "<td style='white-space:nowrap'>" +
@@ -9446,9 +9559,9 @@ function releaseMessagesHTML(rm){
     "</td></tr>").join("");
   return "<h2 class='sec'>Release messages</h2>" +
     "<div class='card'>" +
-    "<p class='dim'>The server sends a signed message to each endpoint when a release is published, when a newer release supersedes a release, and when an item becomes obsolete.</p>" +
+    "<p class='dim'>The server sends a signed message to each endpoint when a release is published, when a newer release supersedes a release, when an item becomes obsolete, when a version is checked in, when a handoff is requested, and when an approval is needed. A Slack, Discord or Teams endpoint gets the chat service's own message instead of the signed JSON.</p>" +
     "<div class='row'><button id='rm-add' class='small'><svg class='icon'><use href='#ic-plus'/></svg> Add endpoint</button></div>" +
-    (eps.length ? "<table><thead><tr><th>URL</th><th>Message kinds</th><th>Status</th><th>Secret</th><th></th></tr></thead><tbody>" + epRows + "</tbody></table>" : "<p class='dim'>No endpoints</p>") +
+    (eps.length ? "<table><thead><tr><th>URL</th><th>Message kinds</th><th>Format</th><th>Status</th><th>Secret</th><th></th></tr></thead><tbody>" + epRows + "</tbody></table>" : "<p class='dim'>No endpoints</p>") +
     "<p style='margin-top:14px'><b>Last deliveries</b></p>" +
     (dels.length ? "<table><thead><tr><th>Time</th><th>Endpoint</th><th>Message kind</th><th>Status</th><th>Tries</th><th>Last error</th><th></th></tr></thead><tbody>" + delRows + "</tbody></table>" : "<p class='dim'>No deliveries</p>") +
     "</div>";
@@ -9475,14 +9588,32 @@ function wireReleaseMessages(v, rm){
       { id:"k_sup", label:"Release superseded", type:"select", value:"yes",
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_obs", label:"Item obsolete", type:"select", value:"yes",
-        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] }
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_chk", label:"Check-in", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_ho", label:"Handoff requested", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_apr", label:"Approval needed", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"preset", label:"Message format", type:"select", value:"json",
+        options:[
+          { value:"json", label:"Signed JSON" },
+          { value:"slack", label:"Slack incoming webhook" },
+          { value:"discord", label:"Discord incoming webhook" },
+          { value:"teams", label:"Teams incoming webhook" }
+        ] }
     ], { label:"Add endpoint", busyLabel:"Adding…", onSubmit: async f => {
       const kinds = [];
       if (f.k_pub === "yes") kinds.push("release.published");
       if (f.k_sup === "yes") kinds.push("release.superseded");
       if (f.k_obs === "yes") kinds.push("item.obsoleted");
+      if (f.k_chk === "yes") kinds.push("item.checked_in");
+      if (f.k_ho === "yes") kinds.push("checkout.handoff_requested");
+      if (f.k_apr === "yes") kinds.push("approval.requested");
       if (!kinds.length) throw new Error("Choose at least one message kind.");
-      return api("POST", "/release-messages/endpoints", { url: f.url, kinds });
+      const body = { url: f.url, kinds };
+      if (f.preset && f.preset !== "json") body.preset = f.preset;
+      return api("POST", "/release-messages/endpoints", body);
     } });
     if (!d) return;
     toast("Endpoint added", "ok");
@@ -10669,12 +10800,14 @@ async function regenerateVersionPreview(vid,button){
 async function viewDetail(v){
   const id = ROUTE.id;
   if (!PROJECTS.length || !USERS.length) await loadCommon();
-  const [d, revs, coms, used, docs] = await Promise.all([
+  const [d, revs, coms, used, docs, handoffs] = await Promise.all([
     api("GET", "/items/" + id),
     api("GET", "/items/" + id + "/revisions").catch(() => ({ revisions: [] })),
     api("GET", "/items/" + id + "/comments").catch(() => ({ comments: [] })),
     api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message })),
-    api("GET", "/items/" + id + "/documents").catch(() => ({ documents: [] }))
+    api("GET", "/items/" + id + "/documents").catch(() => ({ documents: [] })),
+    // The open handoff requests (issue #189): the banner and the header button read them.
+    api("GET", "/items/" + id + "/handoffs").catch(() => ({ requests: [] }))
   ]);
   DETAIL.id = id;
   DETAIL.data = d;
@@ -10683,6 +10816,7 @@ async function viewDetail(v){
   DETAIL.whereUsed = used;
   DETAIL.whereUsedCount = whereUsedCount(used);
   DETAIL.docs = docs.documents || [];
+  DETAIL.handoffs = handoffs.requests || [];
   DETAIL.folderCache = null;
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
@@ -10717,6 +10851,8 @@ async function viewDetail(v){
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
       (takeOver ? "<button id='dtake' class='small'>Take over</button>" : "") +
       (releasable ? "<button id='drelease' class='small'>Release lease</button>" : "") +
+      (lock && lock.user_id !== myId() && !openHandoff(DETAIL.handoffs) ?
+        "<button id='dhandoff' class='small' title='Ask the holder to hand this item over'>Request handoff</button>" : "") +
       "<input type='file' id='dfile' class='hidden'>" +
       "<button id='dnew' class='small primary'" + (lock && !mine ? " disabled title='" +
         esc(lockName(lock) + " has this item checked out. You can check in a new version after they check in or choose Undo checkout.") + "'" : "") +
@@ -10725,6 +10861,7 @@ async function viewDetail(v){
       "<button id='dkebab' class='kebab-btn vis' title='Item actions'>⋮</button>" +
     "</div>" +
     (DETAIL.conflict && DETAIL.conflict.itemId === id ? conflictBannerHtml() : "<div id='dbanner'></div>") +
+    handoffBannerHtml(DETAIL.handoffs) +
     tabStripHtml(detailTabs(), DETAIL.tab, "t") +
     "<div id='dtab'></div>";
   await attachThumbs(v);
@@ -10742,6 +10879,11 @@ async function viewDetail(v){
   wireNativeActions(v);
   if ($("dtake")) $("dtake").onclick = () => takeOverLease(id, lock);
   if ($("drelease")) $("drelease").onclick = () => releaseLease(id, lock);
+  if ($("dhandoff")) $("dhandoff").onclick = () => doHandoffRequest(d.item);
+  const dhandoffReply = $("dhandoff-reply");
+  if (dhandoffReply) dhandoffReply.onclick = () => doHandoffReply(openHandoff(DETAIL.handoffs));
+  const dhandoffCancel = $("dhandoff-cancel");
+  if (dhandoffCancel) dhandoffCancel.onclick = () => doHandoffCancel(openHandoff(DETAIL.handoffs));
   $("dco").onclick = async () => {
     try {
       if (lock) await api("DELETE", "/items/" + id + "/checkout?" + workstationQuery());
@@ -13118,6 +13260,11 @@ function liveFlush(){
   LIVE.batchTimer = null;
   const hints = LIVE.pending; LIVE.pending = [];
   if (!ME) return;
+  // A handoff request (issue #189): the hint does not name the holder, so the item's open
+  // requests are read to find out whether this user is the one asked.
+  for (const h of hints){
+    if (h.action === "item.handoff_requested" && h.item_id) notifyHandoff(h.item_id);
+  }
   if (AUTO_REFRESH && hints.some(h => h.object_type === "*" || h.object_type === "approval_request" ||
     /^item\.(release|lifecycle)/.test(h.action || ""))) refreshApprovalsBadge();
   if (hints.some(h => h.object_type === "job" || h.object_type === "*")) refreshTasks();

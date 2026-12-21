@@ -8706,6 +8706,8 @@ pub struct ReleaseEndpoint {
     pub kinds: Vec<String>,
     pub enabled: bool,
     pub secret: String,
+    /// The chat preset: "" (the signed JSON envelope), "slack", "discord" or "teams".
+    pub preset: String,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -8729,13 +8731,15 @@ pub struct ReleaseDelivery {
     pub delivered_at: Option<DateTime<Utc>>,
 }
 
-const RELEASE_ENDPOINT_COLS: &str = "id, org_id, url, kinds, enabled, secret, created_by,
+const RELEASE_ENDPOINT_COLS: &str = "id, org_id, url, kinds, enabled, secret, preset, created_by,
     created_at, updated_at";
 
 const RELEASE_DELIVERY_COLS: &str = "id, org_id, outbox_id, endpoint_id, kind, status, attempts,
     next_try_at, last_status, last_error, created_at, updated_at, delivered_at";
 
-/// Adds an endpoint of the organization. The secret is stored as the caller gives it.
+/// Adds an endpoint of the organization. The secret is stored as the caller gives it. The preset
+/// is "" (the signed JSON envelope), "slack", "discord" or "teams".
+#[allow(clippy::too_many_arguments)]
 pub async fn create_release_endpoint(
     pool: &PgPool,
     org_id: Uuid,
@@ -8743,11 +8747,12 @@ pub async fn create_release_endpoint(
     kinds: &[String],
     enabled: bool,
     secret: &str,
+    preset: &str,
     created_by: Option<Uuid>,
 ) -> Result<ReleaseEndpoint, PdmError> {
     let sql = format!(
-        "INSERT INTO release_message_endpoints (org_id, url, kinds, enabled, secret, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO release_message_endpoints (org_id, url, kinds, enabled, secret, preset, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING {RELEASE_ENDPOINT_COLS}"
     );
     sqlx::query_as::<_, ReleaseEndpoint>(&sql)
@@ -8756,6 +8761,7 @@ pub async fn create_release_endpoint(
         .bind(kinds)
         .bind(enabled)
         .bind(secret)
+        .bind(preset)
         .bind(created_by)
         .fetch_one(pool)
         .await
@@ -8798,6 +8804,7 @@ pub async fn get_release_endpoint(
 
 /// Changes the given fields of an endpoint. A field given as `None` keeps its value. `None` when
 /// no endpoint of the organization has this id.
+#[allow(clippy::too_many_arguments)]
 pub async fn update_release_endpoint(
     pool: &PgPool,
     org_id: Uuid,
@@ -8805,6 +8812,7 @@ pub async fn update_release_endpoint(
     url: Option<&str>,
     kinds: Option<&[String]>,
     enabled: Option<bool>,
+    preset: Option<&str>,
 ) -> Result<Option<ReleaseEndpoint>, PdmError> {
     let kinds: Option<Vec<String>> = kinds.map(|k| k.to_vec());
     let sql = format!(
@@ -8812,6 +8820,7 @@ pub async fn update_release_endpoint(
             url = COALESCE($3, url),
             kinds = COALESCE($4, kinds),
             enabled = COALESCE($5, enabled),
+            preset = COALESCE($6, preset),
             updated_at = now()
          WHERE org_id = $1 AND id = $2
          RETURNING {RELEASE_ENDPOINT_COLS}"
@@ -8822,6 +8831,7 @@ pub async fn update_release_endpoint(
         .bind(url)
         .bind(kinds)
         .bind(enabled)
+        .bind(preset)
         .fetch_optional(pool)
         .await
         .map_err(PdmError::Db)
@@ -8927,6 +8937,234 @@ pub async fn retry_release_delivery(
     sqlx::query_as::<_, ReleaseDelivery>(&sql)
         .bind(id)
         .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+// ── Handoff requests ─────────────────────────────────────────────────────────────
+
+/// The item's part number, or `None` when the item does not exist or is another organization's.
+pub async fn item_part_number(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar("SELECT part_number FROM items WHERE id = $1 AND org_id = $2")
+        .bind(item_id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The item's part number inside the caller's transaction (for the message worker), or `None`
+/// when the item does not exist or is another organization's.
+pub async fn item_part_number_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar("SELECT part_number FROM items WHERE id = $1 AND org_id = $2")
+        .bind(item_id)
+        .bind(org_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One request that the holder of a check-out hands the item over (issue #189). The names are the
+/// users' display names, or their emails when a display name is empty.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct HandoffRequest {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub requested_by: Uuid,
+    pub requested_by_name: String,
+    pub holder_id: Uuid,
+    pub holder_name: String,
+    pub message: String,
+    /// `open`, `answered` or `cancelled`.
+    pub status: String,
+    pub answer: String,
+    pub answered_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub answered_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+const HANDOFF_COLS: &str = "h.id, h.org_id, h.item_id,
+    (SELECT i.part_number FROM items i WHERE i.id = h.item_id) AS part_number,
+    h.requested_by,
+    (SELECT COALESCE(NULLIF(u.display_name, ''), u.email) FROM users u WHERE u.id = h.requested_by)
+        AS requested_by_name,
+    h.holder_id,
+    (SELECT COALESCE(NULLIF(u.display_name, ''), u.email) FROM users u WHERE u.id = h.holder_id)
+        AS holder_name,
+    h.message, h.status, h.answer, h.answered_by, h.created_at, h.answered_at, h.updated_at";
+
+/// The same columns for an `UPDATE handoff_requests ... RETURNING` (no alias).
+const HANDOFF_ROW_COLS: &str = "id, org_id, item_id,
+    (SELECT i.part_number FROM items i WHERE i.id = handoff_requests.item_id) AS part_number,
+    requested_by,
+    (SELECT COALESCE(NULLIF(u.display_name, ''), u.email) FROM users u
+      WHERE u.id = handoff_requests.requested_by) AS requested_by_name,
+    holder_id,
+    (SELECT COALESCE(NULLIF(u.display_name, ''), u.email) FROM users u
+      WHERE u.id = handoff_requests.holder_id) AS holder_name,
+    message, status, answer, answered_by, created_at, answered_at, updated_at";
+
+/// Adds an open handoff request. `NotFound` when the item is not one of the organization's.
+pub async fn create_handoff_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    requested_by: Uuid,
+    holder_id: Uuid,
+    message: &str,
+) -> Result<HandoffRequest, PdmError> {
+    let sql = format!(
+        "INSERT INTO handoff_requests (org_id, item_id, requested_by, holder_id, message)
+         SELECT $1, $2, $3, $4, $5
+          WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
+         RETURNING {HANDOFF_ROW_COLS}"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .bind(requested_by)
+        .bind(holder_id)
+        .bind(message)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))
+}
+
+/// The open handoff request of the item, if any. An item has at most one open request at a time.
+pub async fn open_handoff_for_item(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Option<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "SELECT {HANDOFF_COLS} FROM handoff_requests h
+         WHERE h.org_id = $1 AND h.item_id = $2 AND h.status = 'open'
+         ORDER BY h.created_at DESC, h.id DESC LIMIT 1"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The handoff requests of the item, open ones first and then the newest settled ones, at most
+/// `limit` rows.
+pub async fn list_item_handoffs(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    limit: i64,
+) -> Result<Vec<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "SELECT {HANDOFF_COLS} FROM handoff_requests h
+         WHERE h.org_id = $1 AND h.item_id = $2
+         ORDER BY (h.status = 'open') DESC, h.created_at DESC, h.id DESC
+         LIMIT $3"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One handoff request of the organization, by id. `None` when it does not exist or is another
+/// organization's.
+pub async fn get_handoff_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "SELECT {HANDOFF_COLS} FROM handoff_requests h WHERE h.org_id = $1 AND h.id = $2"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One handoff request inside the caller's transaction, for the message worker. `None` when it
+/// does not exist or is another organization's.
+pub async fn get_handoff_request_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "SELECT {HANDOFF_COLS} FROM handoff_requests h WHERE h.org_id = $1 AND h.id = $2"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The holder answers an open request. `None` when the request is not open, is another
+/// organization's, or the answering user is not its holder.
+pub async fn answer_handoff_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    answered_by: Uuid,
+    answer: &str,
+) -> Result<Option<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "UPDATE handoff_requests
+            SET status = 'answered', answer = $3, answered_by = $4,
+                answered_at = now(), updated_at = now()
+          WHERE org_id = $1 AND id = $2 AND status = 'open' AND holder_id = $4
+         RETURNING {HANDOFF_ROW_COLS}"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .bind(answer)
+        .bind(answered_by)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The requester cancels their own open request. `None` when the request is not open, is another
+/// organization's, or the caller is not its requester.
+pub async fn cancel_handoff_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<HandoffRequest>, PdmError> {
+    let sql = format!(
+        "UPDATE handoff_requests
+            SET status = 'cancelled', updated_at = now()
+          WHERE org_id = $1 AND id = $2 AND status = 'open' AND requested_by = $3
+         RETURNING {HANDOFF_ROW_COLS}"
+    );
+    sqlx::query_as::<_, HandoffRequest>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .bind(user_id)
         .fetch_optional(pool)
         .await
         .map_err(PdmError::Db)

@@ -11,7 +11,8 @@ use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::message::{
-    Answer, Outcome, backoff, error_text, message_body, message_kind, outcome, status_code,
+    Answer, Outcome, backoff, chat_body, error_text, message_body, message_kind, outcome,
+    status_code,
 };
 use crate::send::{Outgoing, Sender};
 
@@ -24,11 +25,13 @@ const LANE_CAP: usize = 20;
 /// The lease of a claimed try, in seconds. It is longer than the 10 s timeout.
 const LEASE_SECS: i32 = 60;
 
-/// Dispatches the release rows that wait. The claim matches the partial index of migration 0067.
+/// Dispatches the release rows that wait. The claim matches the partial indexes of migration
+/// 0067 (the release kinds) and 0071 (the event kinds).
 const CLAIM_OUTBOX_SQL: &str =
     "SELECT id, org_id, kind, payload, created_at FROM integration_outbox
     WHERE status = 'pending'
-      AND (kind IN ('item.released', 'release.superseded')
+      AND (kind IN ('item.released', 'release.superseded', 'item.checked_in',
+                    'checkout.handoff_requested', 'approval.requested')
            OR (kind = 'item.lifecycle_transitioned' AND payload->>'to' = 'obsolete'))
     ORDER BY created_at, id
     LIMIT 50
@@ -41,12 +44,13 @@ const SUPERSEDED_ROW_SQL: &str =
     "INSERT INTO integration_outbox (org_id, kind, payload, created_at)
     VALUES ($1, 'release.superseded', $2, $3)";
 
-const ENDPOINTS_FOR_ROW_SQL: &str = "SELECT id FROM release_message_endpoints
+/// The endpoints a row goes to, with their chat preset.
+const ENDPOINTS_FOR_ROW_SQL: &str = "SELECT id, preset FROM release_message_endpoints
     WHERE org_id = $1 AND enabled AND $2 = ANY(kinds) AND created_at <= $3";
 
 const INSERT_DELIVERIES_SQL: &str =
     "INSERT INTO release_message_deliveries (org_id, outbox_id, endpoint_id, kind, body)
-    SELECT $1, $2, e, $3, $4 FROM unnest($5::uuid[]) AS e
+    SELECT $1, $2, e, $3, b FROM unnest($4::uuid[], $5::text[]) AS t(e, b)
     ON CONFLICT (outbox_id, endpoint_id) DO NOTHING";
 
 /// The endpoints with a due delivery, the one that waits longest first, so every endpoint gets its
@@ -391,6 +395,31 @@ fn payload_uuid(payload: &Value, key: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// An endpoint and its chat preset.
+#[derive(sqlx::FromRow)]
+struct EndpointPreset {
+    id: Uuid,
+    preset: String,
+}
+
+/// Adds the item's part number to the message data, when the data names an item of the
+/// organization and does not hold one already. A message never fails over a missing part number.
+async fn with_part_number(
+    conn: &mut PgConnection,
+    org_id: Uuid,
+    mut data: Value,
+) -> Result<Value, PdmError> {
+    if data.get("part_number").and_then(Value::as_str).is_some() {
+        return Ok(data);
+    }
+    if let Some(item) = payload_uuid(&data, "item_id")
+        && let Ok(Some(part)) = pdm_db::item_part_number_in(conn, org_id, item).await
+    {
+        data["part_number"] = json!(part);
+    }
+    Ok(data)
+}
+
 /// Makes the deliveries of one release row. Every query runs on the row's transaction.
 async fn dispatch_row(conn: &mut PgConnection, row: &OutboxRow) -> Result<(), PdmError> {
     let Some(kind) = message_kind(&row.kind, &row.payload) else {
@@ -418,7 +447,7 @@ async fn dispatch_row(conn: &mut PgConnection, row: &OutboxRow) -> Result<(), Pd
             .map_err(PdmError::Db)?;
     }
 
-    let endpoints: Vec<Uuid> = sqlx::query_scalar(ENDPOINTS_FOR_ROW_SQL)
+    let endpoints: Vec<EndpointPreset> = sqlx::query_as(ENDPOINTS_FOR_ROW_SQL)
         .bind(row.org_id)
         .bind(kind)
         .bind(row.created_at)
@@ -466,16 +495,56 @@ async fn dispatch_row(conn: &mut PgConnection, row: &OutboxRow) -> Result<(), Pd
             let releases: Vec<Value> = entries.iter().map(pdm_db::feed_entry_json).collect();
             json!({ "item_id": item, "releases": releases })
         }
+        // The check-in row carries what the message needs; the part number is added below.
+        "item.checked_in" => row.payload.clone(),
+        "checkout.handoff_requested" => {
+            // The request row holds the names and the message; the payload only points at it.
+            let Some(req_id) = payload_uuid(&row.payload, "request_id") else {
+                return Ok(());
+            };
+            let Some(request) = pdm_db::get_handoff_request_in(conn, row.org_id, req_id).await?
+            else {
+                return Ok(());
+            };
+            json!({
+                "request_id": request.id,
+                "item_id": request.item_id,
+                "part_number": request.part_number,
+                "requested_by": request.requested_by,
+                "requested_by_name": request.requested_by_name,
+                "holder_id": request.holder_id,
+                "holder_name": request.holder_name,
+                "message": request.message,
+                "created_at": request.created_at,
+            })
+        }
+        "approval.requested" => json!({
+            "request_id": row.payload.get("request_id").cloned().unwrap_or(Value::Null),
+            "item_id": row.payload.get("item_id").cloned().unwrap_or(Value::Null),
+            "requested_by": row.payload.get("requested_by").cloned().unwrap_or(Value::Null),
+            "assignees": row.payload.get("assignees").cloned().unwrap_or(Value::Null),
+        }),
         _ => return Ok(()),
     };
+    let data = with_part_number(conn, row.org_id, data).await?;
 
-    let body = message_body(row.id, kind, row.created_at, data);
+    // One delivery per endpoint. An endpoint with a chat preset gets the chat service's own
+    // message; the others get the signed JSON envelope. Every try sends the stored bytes.
+    let mut ids: Vec<Uuid> = Vec::with_capacity(endpoints.len());
+    let mut bodies: Vec<String> = Vec::with_capacity(endpoints.len());
+    for ep in &endpoints {
+        ids.push(ep.id);
+        bodies.push(match chat_body(&ep.preset, kind, &data) {
+            Some(body) => body,
+            None => message_body(row.id, kind, row.created_at, data.clone()),
+        });
+    }
     sqlx::query(INSERT_DELIVERIES_SQL)
         .bind(row.org_id)
         .bind(row.id)
         .bind(kind)
-        .bind(&body)
-        .bind(&endpoints)
+        .bind(&ids)
+        .bind(&bodies)
         .execute(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
@@ -693,7 +762,9 @@ mod tests {
                 .bind(approval.id)
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(approval_status, "pending");
+        // The approval row is dispatched now (issue #189), but no endpoint of this organization
+        // selects its kind, so it leaves no delivery.
+        assert_eq!(approval_status, "dispatched");
         let no_rev_status: String =
             sqlx::query_scalar("SELECT status FROM integration_outbox WHERE id = $1")
                 .bind(no_rev.id)

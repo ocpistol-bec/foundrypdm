@@ -14,6 +14,20 @@ Foundry PDM server. Dates are UTC.
   compose environment.
 
 ### Added
+- **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
+  #189). A **Request handoff** button on an item another user holds asks that user to hand it
+  over: the request shows on the item page for the holder (with an Answer box), the holder is
+  mailed when mail is configured, and a live toast tells them wherever they are in the app. The
+  holder can check in, release the lock, or answer; the requester can cancel their own request.
+  An admin who releases another user's lease now names a reason, and the audit log keeps it.
+  New routes: `POST /items/{id}/handoff`, `GET /items/{id}/handoffs`,
+  `POST /items/{id}/handoffs/{request_id}/reply`, `DELETE /items/{id}/handoffs/{request_id}`.
+  The outgoing webhook endpoints gain three message kinds — `item.checked_in`,
+  `checkout.handoff_requested` and `approval.requested` — and a chat preset: a Slack, Discord
+  or Teams endpoint gets the chat service's own incoming-webhook message instead of the signed
+  JSON, with the signature over those bytes. The endpoint routes take the new `preset` field.
+  Migration 0071 adds `handoff_requests`, the endpoint `preset` column and the event outbox
+  index.
 - **Settings: default units for display, export and DXF (mm / inches)** (issue #203). A new
   **Units** section in Settings: the organization's default display unit (what the 3D preview's
   overlay labels, the Dimensions panel, Measure, sheet-metal thicknesses and item tooltips read
