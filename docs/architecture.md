@@ -22,7 +22,7 @@ Onshape PDM/branching, Fusion Manage, Git-style revision control — implemented
 | `pdm-api` | axum router: auth, catalog (projects/folders/items), files/versions, locks, check-in, blobs, search, audit, properties, thumbnails, settings, portal. |
 | `pdm-worker` | Postgres job queue; `design.analyze` (measurements) and `preview.render` (thumbnails) by shelling to `solvecraft-cli`. |
 | `pdm-mcp` | MCP server adapter (stub, Phase 5). |
-| `pdm-erp` | ERP integration (stub, Phase 5). |
+| `pdm-erp` | Signed outgoing messages: release messages and event webhooks (check-in, handoff, approval), the chat presets and the delivery worker. |
 | `apps/pdm-server` | Binary: boots the router + optional in-process worker; runs migrations. |
 | `apps/pdm-cli` | Ops CLI: `migrate`, `create-org`, `create-user`, `set-password`, `create-token`. |
 

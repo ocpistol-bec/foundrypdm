@@ -9029,7 +9029,7 @@ pub async fn create_handoff_request(
         "INSERT INTO handoff_requests (org_id, item_id, requested_by, holder_id, message)
          SELECT $1, $2, $3, $4, $5
           WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
-         RETURNING {HANDOFF_COLS}"
+         RETURNING {HANDOFF_ROW_COLS}"
     );
     sqlx::query_as::<_, HandoffRequest>(&sql)
         .bind(org_id)

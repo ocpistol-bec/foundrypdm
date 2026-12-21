@@ -378,7 +378,7 @@ A scoped token downloads released files only: `GET /versions/{version_id}/blob` 
 
 ### ERP release messages (`crates/pdm-api/src/release_messages.rs`, `crates/pdm-erp`)
 
-An org admin registers endpoints. The server sends a signed `POST` to each endpoint when a release is published, when a newer release supersedes a release, and when an item becomes obsolete. The feed stays the record. A receiver that misses a message reads `GET /releases` again. The message id is the outbox row id. It is also the idempotency key, so a receiver drops a message id that it has already seen.
+An org admin registers endpoints. The server sends a signed `POST` to each endpoint when a release is published, when a newer release supersedes a release, when an item becomes obsolete, when a version is checked in, when a handoff is requested, and when an approval is needed. The feed stays the record. A receiver that misses a message reads `GET /releases` again. The message id is the outbox row id. It is also the idempotency key, so a receiver drops a message id that it has already seen.
 
 Message kinds:
 
@@ -387,6 +387,9 @@ Message kinds:
 | `release.published` | A release is published. | `{ release_id, release }`: the revision id and the feed entry of the release. |
 | `release.superseded` | A newer release of the same kind supersedes an older release. | `{ release_id, superseded_by, release }`: the older revision id, the newer revision id and the feed entry of the older release. |
 | `item.obsoleted` | An item becomes obsolete. | `{ item_id, releases }`: the item id and all its releases, both kinds, oldest first. |
+| `item.checked_in` | A version is checked in (issue #189). | `{ item_id, part_number, version_id, seq, version, revision, filename, commit_message, user_id, user_name }`. |
+| `checkout.handoff_requested` | A handoff request is made (issue #189). | `{ request_id, item_id, part_number, requested_by, requested_by_name, holder_id, holder_name, message, created_at }`. |
+| `approval.requested` | An approval is requested, on the item's own approval route and on the release route (issue #189). | `{ request_id, item_id, part_number, requested_by, assignees }`. |
 
 - The `release` field is the feed entry of `GET /releases/{id}`. Its `state` is the state when the server dispatched the message.
 - A preliminary release supersedes only a preliminary release. A production release supersedes only a production release.
@@ -395,6 +398,14 @@ Message kinds:
 - An endpoint that is off gets no new messages. Its waiting deliveries wait until the endpoint is on again.
 - The server sends the messages of one endpoint one at a time, in the order in which it dispatched them. The server dispatches a `release.superseded` message one pass after the `release.published` message of the newer release, so a later message can arrive before it. A retry can also bring a message after a newer one. The order of arrival is not guaranteed.
 - A change of the URL or a new secret applies to the deliveries that wait too. A change of the kinds applies to new messages only.
+
+Chat presets (issue #189). An endpoint can send the chat service's own incoming-webhook message instead of the signed JSON envelope:
+
+- The `preset` field is `""` (absent, `null` or `"none"`), `"slack"`, `"discord"` or `"teams"`. An unknown preset answers 400.
+- Slack and Teams get `{"text": "<one line>"}`; Discord gets `{"content": "<one line>"}`. The line names the event and the item (its part number), and the people it concerns.
+- The signature covers those bytes, like every other body: a receiver verifies `webhook-signature` over the received body as usual.
+- The delivery stores the body the endpoint gets. An endpoint without a preset and one with a preset can both select the same kind; each gets its own format.
+- The test message follows the preset too: a preset endpoint answers the test with its own format.
 
 Body. The server makes the body once for each outbox row, and it sends the same bytes on every try:
 
@@ -486,9 +497,9 @@ Retry rule:
 
 Routes. Every route is for org admins only, and every route is scoped to the admin's organization. A route that changes data is audited. The audit action follows each route.
 
-- `GET /release-messages/endpoints` → `{ endpoints }`. Org admin. Each endpoint has `id`, `url`, `kinds`, `enabled`, `secret_state`, `created_at` and `updated_at`. The secret is not in the answer. `secret_state` is `sealed` (the settings key opens the secret), `plain` (the secret is stored without a settings key) or `unreadable` (the secret is sealed, and no ready key opens it).
-- `POST /release-messages/endpoints` `{ url, kinds, enabled? }` → `{ endpoint, secret }`. Org admin. The URL must be an absolute `https://` URL with a host, at most 2048 characters. It may use `http://` only when `PDM_RELEASE_MESSAGES_ALLOW_HTTP` is on. It must not hold a user name or a password. `kinds` lists at least one of `release.published`, `release.superseded` and `item.obsoleted`. `enabled` defaults to `true`. A URL that fails a rule answers 400, and the error text gives the reason. A missing or unknown kind answers 400. The secret is in the answer once. With `PDM_SETTINGS_KEY_REQUIRED` on and no settings key set, the request answers 409 `settings_key_not_set`. If the settings key file is broken, it answers 409 `settings_key_broken`. Audited as `release_endpoint.created`.
-- `PATCH /release-messages/endpoints/{endpoint_id}` `{ url?, kinds?, enabled? }` → `{ endpoint }`. Org admin. Each field is optional, and each value follows the rules of the POST. A body with no field answers 400 "nothing to change". `404` for an unknown endpoint. Audited as `release_endpoint.updated`.
+- `GET /release-messages/endpoints` → `{ endpoints }`. Org admin. Each endpoint has `id`, `url`, `kinds`, `enabled`, `secret_state`, `preset`, `created_at` and `updated_at`. The secret is not in the answer. `secret_state` is `sealed` (the settings key opens the secret), `plain` (the secret is stored without a settings key) or `unreadable` (the secret is sealed, and no ready key opens it). `preset` is `""`, `"slack"`, `"discord"` or `"teams"`.
+- `POST /release-messages/endpoints` `{ url, kinds, enabled?, preset? }` → `{ endpoint, secret }`. Org admin. The URL must be an absolute `https://` URL with a host, at most 2048 characters. It may use `http://` only when `PDM_RELEASE_MESSAGES_ALLOW_HTTP` is on. It must not hold a user name or a password. `kinds` lists at least one of `release.published`, `release.superseded`, `item.obsoleted`, `item.checked_in`, `checkout.handoff_requested` and `approval.requested`. `enabled` defaults to `true`. `preset` follows the rules above; it defaults to `""` (the signed JSON envelope). A URL that fails a rule answers 400, and the error text gives the reason. A missing or unknown kind, or an unknown preset, answers 400. The secret is in the answer once. With `PDM_SETTINGS_KEY_REQUIRED` on and no settings key set, the request answers 409 `settings_key_not_set`. If the settings key file is broken, it answers 409 `settings_key_broken`. Audited as `release_endpoint.created`.
+- `PATCH /release-messages/endpoints/{endpoint_id}` `{ url?, kinds?, enabled?, preset? }` → `{ endpoint }`. Org admin. Each field is optional, and each value follows the rules of the POST; `preset: null` clears the preset back to the signed JSON envelope. A body with no field answers 400 "nothing to change". `404` for an unknown endpoint. Audited as `release_endpoint.updated`.
 - `DELETE /release-messages/endpoints/{endpoint_id}` → `{ ok: true }`. Org admin. Deletes the endpoint and, with it, its deliveries. `404` for an unknown endpoint. Audited as `release_endpoint.deleted`.
 - `POST /release-messages/endpoints/{endpoint_id}/secret` → `{ endpoint, secret }`. Org admin. Makes a new secret, shown once. The old secret stops working at once. `404` for an unknown endpoint. It follows the same settings key rules as the POST. Audited as `release_endpoint.secret_changed`.
 - `POST /release-messages/endpoints/{endpoint_id}/test` → `{ delivered, status, error }`. Org admin. Sends one `endpoint.test` message at once. `404` for an unknown endpoint. `status` is the HTTP status, or `null` when there was no answer. `error` gives the reason the message did not deliver. The server stores no delivery for the test. Each test has a new `webhook-id`. The test works for an endpoint that is off. With a stored secret that cannot be read, it answers 409 `settings_secret_unreadable`. Audited as `release_endpoint.tested`.
@@ -517,12 +528,34 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   head as its base.
 - Deleting an item whose version another version uses gives `409` with reason `version_in_use`. The item that uses it
   goes first. A project delete removes its assemblies and parts together, and it works.
-- `DELETE /items/{id}/checkout?workstation=&session=&force=` undoes a checkout. The holder releases its lease, and a
+- `DELETE /items/{id}/checkout?workstation=&session=&force=&reason=` undoes a checkout. The holder releases its lease, and a
   request with no `workstation` releases a lease of the same user. `force=true` lets the same user release a
   lease from another workstation or session, and lets an admin release any lease. Another holder without
-  `force` gets 409 `held_elsewhere` with `lock`. With no live lease the answer is `200 { ok: true,
-  released: false }`. A release answers `{ ok: true, released: true }`. The audit row `item.undo_checkout`
-  has `holder`, `workstation`, `session` and `forced`.
+  `force` gets 409 `held_elsewhere` with `lock`. An admin who releases another user's lease must name a
+  `reason` (at most 200 characters, no control characters), else `400`; the audit row records it. With no live
+  lease the answer is `200 { ok: true, released: false }`. A release answers `{ ok: true, released: true }`.
+  The audit row `item.undo_checkout` has `holder`, `workstation`, `session`, `forced` and `reason`.
+- Handoff requests (issue #189). A user asks the holder of a check-out to hand the item over. The holder
+  sees the request on the item page and by mail (when mail is configured), and can check in, release the
+  lock (both as usual), or answer. The request also goes out as a `checkout.handoff_requested` message to
+  the organization's webhook endpoints.
+  - `POST /items/{id}/handoff` `{ message? }` → `{ request, emailed }`. Any signed-in caller of the
+    organization. `message` is at most 2000 characters, no control characters. The item must have a live
+    lease held by someone else: `409 not_checked_out` when nobody holds it, `409 own_checkout` when the
+    caller holds it, `409 handoff_open` when an open request already exists. `emailed` says whether the
+    holder was mailed; a mail failure never refuses the request. Audited as `item.handoff_requested`.
+  - `GET /items/{id}/handoffs` → `{ requests: [HandoffRequest] }`. The item's requests, open ones first
+    and then the newest settled ones, at most 20. Any signed-in caller of the organization.
+  - `POST /items/{id}/handoffs/{request_id}/reply` `{ answer }` → `{ request }`. The holder the request
+    names answers it: `403` for anyone else, `400` for an empty answer, `409 handoff_not_open` once it is
+    settled. `answer` follows the rules of `message`. Audited as `item.handoff_answered`.
+  - `DELETE /items/{id}/handoffs/{request_id}` → `{ request }`. The requester cancels their own open
+    request: `403` for anyone else, `409 handoff_not_open` once it is settled. Audited as
+    `item.handoff_cancelled`.
+  - A `HandoffRequest` has `id`, `item_id`, `part_number`, `requested_by`, `requested_by_name`,
+    `holder_id`, `holder_name`, `message`, `status` (`open`, `answered` or `cancelled`), `answer`,
+    `answered_by`, `created_at` and `answered_at`. The names are display names, or emails when a display
+    name is empty.
 - `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version?,
   workstation?, session?, keep_lease?, references?, unresolved_references? }` → `{ version, lock }`.
   `references` lists the versions that the new version uses: `[{ version_id, occurrences?, kind? }]`. `occurrences`
