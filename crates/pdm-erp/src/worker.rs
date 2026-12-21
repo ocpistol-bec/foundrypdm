@@ -403,12 +403,15 @@ struct EndpointPreset {
 }
 
 /// Adds the item's part number to the message data, when the data names an item of the
-/// organization. A message never fails over a missing part number.
+/// organization and does not hold one already. A message never fails over a missing part number.
 async fn with_part_number(
     conn: &mut PgConnection,
     org_id: Uuid,
     mut data: Value,
 ) -> Result<Value, PdmError> {
+    if data.get("part_number").and_then(Value::as_str).is_some() {
+        return Ok(data);
+    }
     if let Some(item) = payload_uuid(&data, "item_id")
         && let Ok(Some(part)) = pdm_db::item_part_number_in(conn, org_id, item).await
     {
