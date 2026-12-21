@@ -2615,6 +2615,7 @@ const EVENT_LABELS = {
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
   "org.units_updated":"changed the organization's default units",
+  "org.revision_scheme_updated":"changed the revision scheme",
   // Server-wide settings a host admin changes (System › System).
   "host.tool_setting_updated":"changed the install settings of a bundled tool",
   "host.tool_files_removed":"removed the installed files of a bundled tool",
@@ -7804,6 +7805,57 @@ async function releaseApprovalCard(box, canEdit){
   };
 }
 
+// The "Revision scheme" card (Settings): the scheme the organization uses for production
+// release labels and the prefix for preliminary labels. An admin's card.
+async function revisionSchemeCard(box, canEdit, current){
+  if (!box) return;
+  if (!current){ box.innerHTML = "<p>Revision settings could not be loaded. Reload Settings to try again.</p>"; return; }
+  const scheme = current.scheme;
+  const prefix = current.preliminary_prefix;
+  const SCHEME_OPTS = [
+    ["letters", "Letters (A, B, … Z, AA)"],
+    ["numbers", "Numbers (1, 2, 3…)"],
+    ["numbers-padded", "Numbers, zero-padded (01, 02…)"],
+    ["asme", "ASME style letters (no I/O/Q/S/X/Z)"],
+  ];
+  box.innerHTML = "<h2 class='sec'>Revision scheme</h2><div class='card'>" +
+    "<p class='dim' id='rs-hint'>The next production label follows this scheme. Preliminary labels use " +
+    "<b>" + esc(prefix) + "</b>1, <b>" + esc(prefix) + "</b>2 and so on. " +
+    "Existing labels are kept when the scheme changes. Default: letters with <b>P</b> prefix.</p>" +
+    "<div class='grid2'>" +
+    setSelect("rs-scheme", "Production scheme", SCHEME_OPTS, scheme,
+      Object.assign({ hint:"How the next production label is written." }, { canEdit })) +
+    setInput("rs-prefix", "Preliminary prefix", prefix,
+      Object.assign({ hint:"One or more letters, no digit. Default: P." }, { canEdit })) +
+    "</div>" +
+    (canEdit ? "<div class='row'><button id='rs-save'>Save revision scheme</button>" +
+    "<span class='dim' id='rs-state' role='status'></span></div>" : "") + "</div>";
+  const schemeSel = $("rs-scheme"), prefixIn = $("rs-prefix"), save = $("rs-save"), state = $("rs-state");
+  if (!save) return;
+  let changed = false;
+  const noteChange = () => { changed = schemeSel.value !== scheme || prefixIn.value !== prefix; state.textContent = changed ? "Unsaved changes" : ""; };
+  schemeSel.onchange = noteChange;
+  prefixIn.oninput = noteChange;
+  save.onclick = async () => {
+    if (save.disabled) return;
+    const newPrefix = prefixIn.value.trim();
+    if (newPrefix === "" || !newPrefix.split("").every(c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))){
+      fieldProblem("rs-prefix", "Enter one or more letters, with no digit.");
+      prefixIn.focus();
+      return;
+    }
+    save.disabled = schemeSel.disabled = prefixIn.disabled = true; save.textContent = "Saving…";
+    try {
+      const d = await api("PUT", "/settings/revision-scheme", {
+        scheme: schemeSel.value,
+        preliminary_prefix: newPrefix,
+      });
+      revisionSchemeCard(box, canEdit, d);
+      $("rs-state").textContent = "Saved";
+    } catch(e){ toast("Revision scheme not saved: " + e.message, "err"); }
+    finally { save.disabled = schemeSel.disabled = prefixIn.disabled = false; save.textContent = "Save revision scheme"; }
+  };
+}
 // The "History & retention" card (Settings): how much the vault holds, which versions the
 // organization keeps, and the pruning that removes what the policy does not keep. An admin's
 // card: the setting, the preview and the pruning are admin actions.
@@ -9086,7 +9138,7 @@ function nestBlankHint(key, unit){
 
 async function viewSettings(v){
   const canEdit = isRole("admin");
-  const [d, gp, mail, osh, proj, preview, nestDef, taskLim, unitsD] = await Promise.all([
+  const [d, gp, mail, osh, proj, preview, nestDef, taskLim, unitsD, revScheme] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
     mailSettingsRead().catch(() => ({})),
@@ -9095,7 +9147,8 @@ async function viewSettings(v){
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
     api("GET", "/settings/nest-defaults").catch(() => ({ defaults: null })),
     api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null })),
-    api("GET", "/settings/units").catch(() => null)
+    api("GET", "/settings/units").catch(() => null),
+    api("GET", "/settings/revision-scheme").catch(() => null)
   ]);
   const nd = nestDef.defaults || {};
   const prefixes = d.prefixes || [];
@@ -9223,6 +9276,7 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
+    "<div id='revision-scheme'></div>" +
     (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
     "Admins can also reset the password of any user in Administration.</p>" +
@@ -9232,6 +9286,7 @@ async function viewSettings(v){
   const cpBtn = $("changepw");
   if (cpBtn) cpBtn.onclick = () => changePassword();
   releaseApprovalCard($("release-approval"), canEdit);
+  revisionSchemeCard($("revision-scheme"), canEdit, revScheme);
   retentionCard($("retention-section"), canEdit);
   wireFontPicker(v);
   wireThemePicker(v);
@@ -12969,9 +13024,9 @@ function tabRevisions(box){
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
     "and pins the exact version of every document of the part. " +
-    "A preliminary release (P1, P2 and so on) sends a version out for approval. It does not mark the item released.</div>" :
+    "A preliminary release sends a version out for approval. It does not mark the item released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
-    "(production labels go A, B, C, preliminary labels go P1, P2, P3).</div>";
+    "using your organization’s revision scheme.</div>";
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
     if (!revision) return;

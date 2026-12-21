@@ -79,3 +79,24 @@ test("a failed load says so and offers to try again", async () => {
   await h.$("ra-retry").onclick();
   assert.match(h.box.innerHTML, /checked/);
 });
+
+test("revision settings preserve the saved scheme and send the edited prefix", async () => {
+  const box = {}, fields = {}, calls = [];
+  const $ = id => fields[id] ||= {};
+  const ctx = loadFunctions(["setHint", "setInput", "setSelect", "revisionSchemeCard"], {
+    $, esc: String, api: async (method, path, body) => {
+      calls.push([method, path, body.scheme, body.preliminary_prefix]);
+      return body;
+    }
+  });
+  const current = { scheme:"numbers-padded", preliminary_prefix:"D" };
+  await ctx.revisionSchemeCard(box, true, current);
+  assert.match(box.innerHTML, /value='numbers-padded' selected/);
+  $("rs-scheme").value = "asme";
+  $("rs-prefix").value = " DR ";
+  await $("rs-save").onclick();
+  assert.deepEqual(calls, [["PUT", "/settings/revision-scheme", "asme", "DR"]]);
+  assert.match(box.innerHTML, /value='DR'/);
+  await ctx.revisionSchemeCard(box, false, current);
+  assert.doesNotMatch(box.innerHTML, /id='rs-save'/);
+});

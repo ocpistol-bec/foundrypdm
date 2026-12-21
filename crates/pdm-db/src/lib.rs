@@ -9,7 +9,7 @@
 )]
 
 use chrono::{DateTime, Duration, Utc};
-use pdm_core::revision::ReleaseKind;
+use pdm_core::revision::{ReleaseKind, RevisionSettings};
 use pdm_core::*;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -1188,6 +1188,47 @@ pub async fn org_setting_bool(pool: &PgPool, org_id: Uuid, key: &str) -> Result<
     .await
     .map_err(PdmError::Db)?;
     Ok(v.unwrap_or(false))
+}
+
+/// The key in the organization's `settings` that holds the revision scheme.
+pub const REVISION_SCHEME_KEY: &str = "revision_scheme";
+
+/// The org's revision settings (`settings->'revision_scheme'`); unset reads as the default
+/// (letters scheme, "P" preliminary prefix).
+pub async fn get_revision_settings(
+    pool: impl sqlx::PgExecutor<'_>,
+    org_id: Uuid,
+) -> Result<RevisionSettings, PdmError> {
+    let v: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings->'revision_scheme' FROM organizations WHERE id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    Ok(RevisionSettings::from_stored(v.as_ref()))
+}
+
+/// Store the org's revision settings (validated first; replaces the whole object). Returns what
+/// was stored.
+pub async fn set_revision_settings(
+    pool: &PgPool,
+    org_id: Uuid,
+    settings: &RevisionSettings,
+) -> Result<RevisionSettings, PdmError> {
+    let mut settings = settings.clone();
+    settings.validate()?;
+    let json = settings.to_json();
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{revision_scheme}', $1, true) WHERE id = $2",
+    )
+    .bind(json)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(settings)
 }
 
 // ── Users ────────────────────────────────────────────────────────────────
@@ -8205,7 +8246,7 @@ pub async fn release_revision(
     version_id: Uuid,
     released_by: Option<Uuid>,
     release_note: &str,
-    scheme: &str,
+    _scheme: &str,
     kind: ReleaseKind,
 ) -> Result<FileRevision, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -8217,7 +8258,6 @@ pub async fn release_revision(
         version_id,
         released_by,
         release_note,
-        scheme,
         kind,
         None,
         None,
@@ -8242,7 +8282,6 @@ async fn release_revision_in(
     version_id: Uuid,
     released_by: Option<Uuid>,
     release_note: &str,
-    scheme: &str,
     kind: ReleaseKind,
     snapshot: Option<&serde_json::Value>,
     approval_request: Option<Uuid>,
@@ -8275,9 +8314,11 @@ async fn release_revision_in(
     )
     .await?;
     refuse_older_production(&mut *tx, item_id, version_id, kind).await?;
+    let settings = get_revision_settings(&mut *tx, org_id).await?;
+    let scheme = settings.scheme.as_str();
     let label = match label {
         Some(l) => l.to_string(),
-        None => next_label_in(&mut *tx, item_id, kind).await?,
+        None => next_label_in(&mut *tx, &settings, item_id, kind).await?,
     };
     // clock_timestamp(), not the transaction's start time: a release that waited for the item
     // lock sorts after the release that held it.
@@ -8400,6 +8441,7 @@ async fn refuse_older_production(
 /// Labels that pending approval requests ask for are skipped.
 async fn next_label_in(
     conn: &mut sqlx::PgConnection,
+    settings: &RevisionSettings,
     item_id: Uuid,
     kind: ReleaseKind,
 ) -> Result<String, PdmError> {
@@ -8426,17 +8468,20 @@ async fn next_label_in(
     .fetch_all(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
-    Ok(pdm_core::revision::next_label(kind, &released, &reserved))
+    Ok(settings.next_label(kind, &released, &reserved))
 }
 
 /// The label that a release of `kind` with no label gets now (`GET /items/{id}/revisions/next`).
+/// The organization's revision scheme decides how the label is written.
 pub async fn next_revision_label(
     pool: &PgPool,
+    org_id: Uuid,
     item_id: Uuid,
     kind: ReleaseKind,
 ) -> Result<String, PdmError> {
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
-    next_label_in(&mut conn, item_id, kind).await
+    let settings = get_revision_settings(&mut *conn, org_id).await?;
+    next_label_in(&mut conn, &settings, item_id, kind).await
 }
 
 /// Resolve the immutable version pinned by a release label on this item.
@@ -10045,7 +10090,6 @@ pub async fn decide_approval_request(
                 version_id,
                 Some(user_id),
                 &note,
-                "alpha",
                 kind,
                 stored_snapshot.as_ref(),
                 Some(id),
@@ -16560,8 +16604,8 @@ mod tests {
             kinds,
             ["preliminary", "preliminary", "production", "preliminary", "production"]
         );
-        assert_eq!(next_revision_label(&pool, item, prod).await?, "C");
-        assert_eq!(next_revision_label(&pool, item, pre).await?, "P4");
+        assert_eq!(next_revision_label(&pool, org_id, item, prod).await?, "C");
+        assert_eq!(next_revision_label(&pool, org_id, item, pre).await?, "P4");
 
         // 2. The second-label rule. v4 has only a preliminary release, and v2 and v3 have
         // production releases.
@@ -17417,6 +17461,56 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn revision_scheme_is_kept_per_organization() -> Result<(), Box<dyn std::error::Error>> {
+        use pdm_core::revision::RevisionScheme;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let a_name = format!("rev-scheme-a-{}", Uuid::new_v4());
+        let a = create_org(&pool, &a_name).await?;
+        let b = create_org(&pool, &format!("rev-scheme-b-{}", Uuid::new_v4())).await?;
+
+        // Default: letters with "P" prefix.
+        let default = RevisionSettings::default();
+        assert_eq!(get_revision_settings(&pool, a.id).await?, default);
+        assert_eq!(get_revision_settings(&pool, b.id).await?, default);
+
+        // Org A picks numbers with "N" prefix.
+        let wanted = RevisionSettings {
+            scheme: RevisionScheme::Numbers,
+            preliminary_prefix: "N".into(),
+        };
+        set_revision_settings(&pool, a.id, &wanted).await?;
+        assert_eq!(get_revision_settings(&pool, a.id).await?, wanted);
+        assert_eq!(get_revision_settings(&pool, b.id).await?, default);
+
+        let project = create_project(&pool, a.id, "Revisions", "").await?;
+        let item = create_item(&pool, a.id, project.id, None, "R1", "", "BE", None).await?;
+        assert_eq!(
+            next_revision_label(&pool, a.id, item.id, ReleaseKind::Production).await?,
+            "1"
+        );
+        assert_eq!(
+            next_revision_label(&pool, a.id, item.id, ReleaseKind::Preliminary).await?,
+            "N1"
+        );
+
+        // Invalid updates leave the saved scheme intact.
+        let mut bad = RevisionSettings::default();
+        bad.preliminary_prefix = "1".into();
+        assert!(matches!(
+            set_revision_settings(&pool, a.id, &bad).await,
+            Err(PdmError::BadRequest(_))
+        ));
+        assert_eq!(get_revision_settings(&pool, a.id).await?, wanted);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
     async fn approving_releases_what_was_asked_or_nothing() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = PgPoolOptions::new()
@@ -17631,7 +17725,7 @@ mod tests {
             create_approval_request(&pool, org.id, item.id, None, &[], Some(&auto)).await?;
         create_approval_request(&pool, org.id, item.id, None, &[], Some(&named)).await?;
         assert_eq!(
-            next_revision_label(&pool, item.id, ReleaseKind::Production).await?,
+            next_revision_label(&pool, org.id, item.id, ReleaseKind::Production).await?,
             "B"
         );
         let out =
