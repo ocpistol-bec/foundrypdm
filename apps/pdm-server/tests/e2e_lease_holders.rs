@@ -273,7 +273,7 @@ async fn e2e_lease_holders() {
     let v = item_answer(&client, &token_a, &item_id).await;
     assert!(v["lease"].is_null(), "no lease after the undo");
 
-    // 8. Ana checks out again. Ben is refused. The admin releases Ana's lease with force.
+    // 8. Ana checks out again. Ben is refused. The admin releases Ana's lease with force and a reason.
     let r = checkout(token_a.clone(), "e2e-a", "").await;
     assert_eq!(r.status(), StatusCode::OK, "checkout for the other-user case");
     let r = checkout(token_b.clone(), "e2e-b", "").await;
@@ -282,8 +282,28 @@ async fn e2e_lease_holders() {
     assert_eq!(reason(&body), "held_elsewhere");
     assert_eq!(body["lock"]["display_name"], "Ana");
 
+    // Breaking another user's lease without a reason is refused: the audit log keeps the reason.
     let r = client
         .delete(format!("{}/items/{item_id}/checkout?workstation=admin-pc&force=true", base()))
+        .bearer_auth(admin_token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "a break needs a reason");
+    assert!(
+        r.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("reason"),
+        "the refusal names the reason"
+    );
+
+    let r = client
+        .delete(format!(
+            "{}/items/{item_id}/checkout?workstation=admin-pc&force=true&reason={}",
+            base(),
+            "the holder is on leave"
+        ))
         .bearer_auth(admin_token())
         .send()
         .await
@@ -291,7 +311,7 @@ async fn e2e_lease_holders() {
     assert_eq!(r.status(), StatusCode::OK, "admin force release");
     assert_eq!(r.json::<Value>().await.unwrap()["released"], true);
 
-    // The audit trail names the forced release.
+    // The audit trail names the forced release and its reason.
     let r = client
         .get(format!("{}/audit?item={item_id}", base()))
         .bearer_auth(admin_token())
@@ -304,8 +324,14 @@ async fn e2e_lease_holders() {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|e| e["action"] == "item.undo_checkout" && e["detail"]["forced"] == true);
-    assert!(forced, "the forced release is in the audit trail");
+        .find(|e| e["action"] == "item.undo_checkout" && e["detail"]["forced"] == true)
+        .cloned();
+    let forced = forced.expect("the forced release is in the audit trail");
+    assert_eq!(
+        forced["detail"]["reason"].as_str(),
+        Some("the holder is on leave"),
+        "the reason is in the audit trail"
+    );
 
     // 9. Ana checks out again. The item answer shows her lease. Then the lease ends in the database.
     let r = checkout(token_a.clone(), "e2e-a", "").await;

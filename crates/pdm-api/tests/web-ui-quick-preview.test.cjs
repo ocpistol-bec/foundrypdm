@@ -139,8 +139,9 @@ function previewHarness(answer, extra){
 // ── the menu entry ───────────────────────────────────────────────────────
 test("the Preview menu entry opens the quick preview of the item", () => {
   const seen = [];
-  const ctx = loadFunctions(["itemMenuEntries", "canHardDelete"], {
+  const ctx = loadFunctions(["itemMenuEntries", "canHardDelete", "openHandoff"], {
     isRole: () => true, ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
+    myId: () => "u1",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
     toolOn: () => true, webEditorFor: () => null,
     quickPreview: id => seen.push(id),
@@ -152,8 +153,9 @@ test("the Preview menu entry opens the quick preview of the item", () => {
   pv.act();
   assert.deepEqual(seen, ["i1"]);
   // The item's own page keeps its Preview tab: no duplicate entry there.
-  const onPage = loadFunctions(["itemMenuEntries", "canHardDelete"], {
+  const onPage = loadFunctions(["itemMenuEntries", "canHardDelete", "openHandoff"], {
     isRole: () => true, ME:{}, ROUTE:{ name:"detail" }, DETAIL:{ id:"i1" }, PMAP:{}, myName: () => "Me",
+    myId: () => "u1",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
     toolOn: () => true, webEditorFor: () => null,
     quickPreview: () => assert.fail("no Preview entry on the item page"),

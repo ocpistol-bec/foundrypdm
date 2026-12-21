@@ -25,9 +25,10 @@ const ITEM = { id: "item-1", part_number: "PN-1", head_version_seq: 0, archived_
 function menuFor(role, server){
   const me = { user: { role, name: "tester" } };
   if (server !== undefined) me.hard_delete_role = server;
-  const ctx = loadFunctions(["isRole", "canHardDelete", "itemMenuEntries"], {
+  const ctx = loadFunctions(["isRole", "canHardDelete", "itemMenuEntries", "openHandoff"], {
     ME: me, ROUTE: { name: "list", pid: "proj-1" }, DETAIL: {}, PMAP: {},
     PdmEditors: { forFile: () => null }, convertibleByName: () => false, myName: () => "someone",
+    myId: () => "u1",
     // The tool gating (Settings › System Install switches) is off: every tool offered.
     toolOn: () => true, webEditorFor: () => null,
   });

@@ -14,6 +14,7 @@ use tokio::process::Command;
 use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
+use crate::handoff;
 use crate::oidc_routes;
 use crate::release_messages;
 use crate::releases;
@@ -73,7 +74,7 @@ pub struct CheckoutReq {
     pub session: Option<String>,
 }
 
-/// DELETE /items/{item_id}/checkout?workstation=..&session=..&force=true
+/// DELETE /items/{item_id}/checkout?workstation=..&session=..&force=true&reason=..
 #[derive(Deserialize)]
 pub struct UndoCheckoutQuery {
     pub workstation: Option<String>,
@@ -82,6 +83,10 @@ pub struct UndoCheckoutQuery {
     /// workstation, or anyone's lease for an admin.
     #[serde(default)]
     pub force: Option<bool>,
+    /// Why the lease is being released. Required when an admin releases another user's lease, so
+    /// the audit log records the reason.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4217,11 +4222,12 @@ pub async fn checkout(
     .into_response())
 }
 
-/// DELETE /items/{item_id}/checkout?workstation=&session=&force=
+/// DELETE /items/{item_id}/checkout?workstation=&session=&force=&reason=
 ///
 /// The holder releases its lease. `force` lets the same user release a lease from another
 /// workstation or session, and lets an admin release anyone's lease. With no live lease the answer
-/// is `released: false`, so a retry after a lost answer does not fail.
+/// is `released: false`, so a retry after a lost answer does not fail. An admin who releases
+/// another user's lease must name a `reason`; the audit row records it.
 pub async fn undo_checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4243,6 +4249,17 @@ pub async fn undo_checkout(
         query.force.unwrap_or(false),
         user.role == "admin",
     );
+    let reason = pdm_core::lease_text(query.reason.as_deref(), "reason").map_err(AppError)?;
+    // Breaking someone else's lease leaves a reason in the audit log. The same user's own lease
+    // from another workstation needs none.
+    if decision == pdm_core::UndoCheckout::ReleaseForced
+        && lock.as_ref().is_some_and(|l| l.user_id != user.id)
+        && reason.is_empty()
+    {
+        return Err(AppError(PdmError::BadRequest(
+            "releasing another user's lease needs a reason".into(),
+        )));
+    }
     let lock = match decision {
         pdm_core::UndoCheckout::NothingHeld => {
             return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
@@ -4273,6 +4290,7 @@ pub async fn undo_checkout(
             "workstation": lock.workstation,
             "session": lock.session,
             "forced": decision == pdm_core::UndoCheckout::ReleaseForced,
+            "reason": reason,
         })),
     )
     .await?;
@@ -4463,6 +4481,31 @@ pub async fn checkin(
         })),
     )
     .await?;
+
+    // 6b. The check-in goes out as a webhook message (issue #189): the version the check-in made.
+    //     Best effort: a failed queue does not refuse a check-in that is already stored.
+    let user_name = if user.display_name.trim().is_empty() {
+        user.email.as_str()
+    } else {
+        user.display_name.as_str()
+    };
+    let _ = pdm_db::enqueue_outbox(
+        &state.pool,
+        org,
+        "item.checked_in",
+        &serde_json::json!({
+            "item_id": item_id,
+            "version_id": version.id,
+            "seq": version.seq,
+            "version": version.version,
+            "revision": version.revision,
+            "filename": filename,
+            "commit_message": commit_msg,
+            "user_id": user.id,
+            "user_name": user_name,
+        }),
+    )
+    .await;
 
     // The new version holds the unresolved references that this check-in wrote, so their count is
     // the length of the list.
@@ -14235,6 +14278,17 @@ pub fn api_router() -> Router<AppState> {
             post(checkout).delete(undo_checkout),
         )
         .route("/items/{item_id}/checkin", post(checkin))
+        // Handoff requests (issue #189): ask the holder to hand a checked-out item over.
+        .route("/items/{item_id}/handoff", post(handoff::request_handoff))
+        .route("/items/{item_id}/handoffs", get(handoff::list_handoffs))
+        .route(
+            "/items/{item_id}/handoffs/{request_id}/reply",
+            post(handoff::reply_handoff),
+        )
+        .route(
+            "/items/{item_id}/handoffs/{request_id}",
+            delete(handoff::cancel_handoff),
+        )
         .route("/items/{item_id}/versions", get(list_item_versions))
         .route(
             "/items/{item_id}/versions/compare",

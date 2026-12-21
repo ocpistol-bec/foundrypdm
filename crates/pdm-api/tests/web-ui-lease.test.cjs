@@ -50,8 +50,9 @@ async function renderItem({ lock, role = "editor", me = "me" }){
     return buttons.get(id);
   };
   const openModal = async (title, fields, opt, extra) => {
-    dialogs.push({ title, label: opt && opt.label, extra: extra || "" });
-    return dialogs.answer === false ? null : (opt && opt.onSubmit ? opt.onSubmit({}) : true);
+    dialogs.push({ title, label: opt && opt.label, extra: extra || "", fields: fields || [] });
+    // The dialog's fields get an answer; the reason field is what the release-lease dialog needs.
+    return dialogs.answer === false ? null : (opt && opt.onSubmit ? opt.onSubmit({ reason: "holder is on leave" }) : true);
   };
   const ctx = loadFunctions(["viewDetail", "takeOverLease", "releaseLease", "workstationQuery"], {
     ROUTE: { id: "item", name: "detail" }, DETAIL: {}, PMAP: {}, PROJECTS: [{ id: "p1" }], USERS: [{ id: "me" }],
@@ -122,13 +123,15 @@ test("Take over does nothing when the user cancels the dialog", async () => {
   assert.deepEqual(page.calls.filter(c => !c.startsWith("GET")), []);
 });
 
-test("Release lease asks first, names the holder, then force-releases the lease", async () => {
+test("Release lease asks first, names the holder, then force-releases the lease with a reason", async () => {
   const page = await renderItem({ lock: bobsLease, role: "admin" });
   page.buttons.get("drelease").onclick();
   await new Promise(r => setImmediate(r));
   assert.equal(page.dialogs[0].title, "Release the lease held by Bob?");
   assert.equal(page.dialogs[0].label, "Release lease");
+  assert.ok(page.dialogs[0].fields.some(f => f.id === "reason" && f.required),
+    "the reason goes into the audit log, so the dialog asks for it");
   assert.deepEqual(page.calls.filter(c => !c.startsWith("GET")), [
-    "DELETE /items/item/checkout?workstation=test&force=true",
+    "DELETE /items/item/checkout?workstation=test&force=true&reason=holder%20is%20on%20leave",
   ]);
 });
