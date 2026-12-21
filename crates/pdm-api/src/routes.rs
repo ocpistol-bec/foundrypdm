@@ -5553,9 +5553,10 @@ pub async fn next_revision(
     Path(item_id): Path<Uuid>,
     Query(q): Query<NextRevisionQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    owned_item(&state, require_org(&authed), item_id).await?;
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
     let kind = release_kind(q.kind.as_deref())?;
-    let label = pdm_db::next_revision_label(&state.pool, item_id, kind).await?;
+    let label = pdm_db::next_revision_label(&state.pool, org, item_id, kind).await?;
     Ok(serde_json::json!({ "label": label, "kind": kind.as_str() }).into())
 }
 
@@ -6521,7 +6522,8 @@ pub async fn release(
     // one) means the next label at approval.
     let asked_label = body.label.clone().filter(|l| !l.trim().is_empty());
     if let Some(label) = &asked_label {
-        pdm_core::revision::check_typed_label(kind, label).map_err(|message| {
+        let settings = pdm_db::get_revision_settings(&state.pool, org).await?;
+        pdm_core::revision::check_typed_label_with_settings(&settings, kind, label).map_err(|message| {
             AppError(PdmError::BadRequestBecause {
                 reason: "label_kind",
                 message,
@@ -14144,6 +14146,11 @@ pub fn api_router() -> Router<AppState> {
             "/settings/release-approval",
             get(crate::release_approval::get_release_approval)
                 .put(crate::release_approval::put_release_approval),
+        )
+        .route(
+            "/settings/revision-scheme",
+            get(crate::revision_scheme::get_revision_scheme)
+                .put(crate::revision_scheme::put_revision_scheme),
         )
         .route("/settings/cad-cli", get(get_cad_cli))
         .route("/settings/cad-cli/update", post(update_cad_cli))

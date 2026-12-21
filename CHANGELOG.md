@@ -28,6 +28,14 @@ Foundry PDM server. Dates are UTC.
   JSON, with the signature over those bytes. The endpoint routes take the new `preset` field.
   Migration 0071 adds `handoff_requests`, the endpoint `preset` column and the event outbox
   index.
+- **Releases: each organization chooses its revision scheme** (issue #190). A new **Revision scheme**
+  setting in Admin → Settings lets an organization pick how production release labels are written:
+  letters (A, B, … Z, AA, the default), numbers (1, 2, 3…), zero-padded numbers (01, 02…) or
+  ASME-style letters skipping I/O/Q/S/X/Z, plus a preliminary prefix (default "P"). The next-label
+  suggestion (`GET /items/{id}/revisions/next`) and the release dialog follow the setting; existing
+  labels are kept. Preliminary label numbers count all preliminary releases of the item, so a prefix
+  change continues the count (P1, P2 then prefix R gives R3). New routes:
+  `GET/PUT /settings/revision-scheme` (admin to change). Audited as `org.revision_scheme_updated`.
 - **Settings: default units for display, export and DXF (mm / inches)** (issue #203). A new
   **Units** section in Settings: the organization's default display unit (what the 3D preview's
   overlay labels, the Dimensions panel, Measure, sheet-metal thicknesses and item tooltips read

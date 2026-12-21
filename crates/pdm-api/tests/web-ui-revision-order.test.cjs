@@ -101,9 +101,9 @@ test("the server orders revisions by release time and picks labels in one place"
     "the item list and the flat-pattern export take the revision released last");
   assert.equal((db.match(/refuse_second_label\(\s*&mut /g) || []).length, 3, "at release, at the approval request and at the decision");
   assert.match(db, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, clock_timestamp\(\),/, "the release time is the insert time");
-  assert.match(db, /pdm_core::revision::next_label\(\s*kind,\s*&released,\s*&reserved,?\s*\)/, "pending labels are reserved");
+  assert.match(db, /settings\.next_label\(\s*kind,\s*&released,\s*&reserved,?\s*\)/, "pending labels are reserved");
   assert.match(routes, /\.route\("\/items\/\{item_id\}\/revisions\/next", get\(next_revision\)\)/);
-  assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, item_id, kind\)\.await\?;/);
+  assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, org, item_id, kind\)\.await\?;/);
   assert.match(routes, /asked_label\.as_deref\(\),\s*target_id,/, "a blank label lets the server pick, under the item lock");
 });
 
