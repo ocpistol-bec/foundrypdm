@@ -22,14 +22,15 @@ the *original nominal curves* (not the solver's collision polygons).
 1. **Prepare flat patterns.** Each part needs a flat-pattern DXF: generated
    from a SolidCraft sheet-metal design (`sheet.flat-pattern` job) or uploaded
    directly (`POST /items/{id}/flat-pattern`). DXF items whose head version is
-   itself a `.dxf` can nest without an explicit flat pattern.
+   itself a `.dxf` appear in the parts picker without a sheet-metal spec.
+   Check in the DXF under **Items**, then select it in **New nest → Parts**.
 2. **Create the nest.** In the portal, open **Nesting → New nest** (or select
    items under **Items** and choose **Create nest**). The same nest can feed a
    laser or a router. The create panel has:
    - **Sheet information** — length, width, grain direction (along length /
      along width / any), edge margin, and separate horizontal / vertical part
      spacing.
-   - **Parts** — one line per part, chosen from the list of sheet-metal parts.
+   - **Parts** — one line per part, chosen from checked-in DXFs and sheet-metal parts.
      Each line has a quantity and per-part options: *mirror original* (nest a
      mirror of the geometry, e.g. cutting the opposite face), *flipping
      allowed* (let the solver place mirrored copies), and *grain* (align this

@@ -248,18 +248,23 @@ test("org defaults are applied once per new panel, in their own unit", async () 
   assert.equal(ctx.nc().margin, "7", "coming back keeps the user's edit");
 });
 
-test("the part picker pages through every sheet-metal part and reports a failed load", async () => {
+test("the part picker pages through sheet-metal parts and standalone DXFs and reports a failed load", async () => {
   const calls = [];
   const ctx = loadNest({ api: async (m, url) => {
     calls.push(url);
     if (url === "/sheet-metal") return { sheet_metal: [{ item_id: "p1" }, { item_id: "p250" }] };
     const page = +url.match(/page=(\d+)/)[1];
+    if (url.includes("kind=dxf")) return page === 1
+      ? { items: [{ id: "p1", part_number: "A-1", filename: "a.dxf" }], has_more: true }
+      : { items: [{ id: "raw", part_number: "B-1", filename: "plate.DXF" }] };
     return page === 1 ? { items: [{ id: "p1", part_number: "A-1" }], has_more: true }
       : { items: [{ id: "p250", part_number: "A-250" }], has_more: false };
   } });
   const got = await ctx.loadNestableParts();
-  assert.deepEqual(plain(got.map(c => c.name)), ["A-1", "A-250"]);
-  assert.deepEqual(calls.slice(1), ["/items?sheet_metal=true&limit=200&page=1", "/items?sheet_metal=true&limit=200&page=2"]);
+  assert.deepEqual(plain(got.map(c => c.name)), ["A-1", "A-250", "B-1"]);
+  assert.deepEqual(plain(got[2]), { id: "raw", name: "B-1", hasFlat: true, fromDxfFile: true, material: "" });
+  assert.deepEqual(calls.slice(1), ["/items?sheet_metal=true&limit=200&page=1", "/items?sheet_metal=true&limit=200&page=2",
+    "/items?kind=dxf&limit=200&page=1", "/items?kind=dxf&limit=200&page=2"]);
   const failing = loadNest({ api: async () => { throw new Error("boom"); } });
   await assert.rejects(failing.loadNestableParts(), /boom/);
   // The panel says so, with Retry, instead of "no sheet-metal parts".
@@ -267,7 +272,7 @@ test("the part picker pages through every sheet-metal part and reports a failed 
   v.querySelector = () => null;
   failing.nc().active = true;
   await failing.viewLaserNests(v);
-  assert.match(v.innerHTML, /The sheet-metal parts did not load boom/);
+  assert.match(v.innerHTML, /The nesting parts did not load boom/);
   assert.match(v.innerHTML, /id='ncRetry'>Retry</);
   assert.equal(typeof failing.dom.$("ncRetry").onclick, "function");
 });
