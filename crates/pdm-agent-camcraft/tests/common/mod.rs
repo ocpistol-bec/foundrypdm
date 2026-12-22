@@ -70,11 +70,11 @@ pub fn cutting_points(program: &str, top: f64, sections: &[&str]) -> Cutting {
     (pts, moves, speeds)
 }
 
-/// The parts' outer boxes in the program's coordinates. The features answer's contour centres are
-/// CamCraft's job coordinates, the sheet's centre at 0,0 (whatever the key's name says); the work
-/// zero is the sheet's corner at the most X and least Y, so
-/// X = job X - length / 2 and Y = job Y + width / 2.
-pub fn part_boxes(features: &Value, length: f64, width: f64) -> Vec<[f64; 4]> {
+/// The parts' outer boxes in the program's coordinates. The features answer's
+/// `centre_from_sheet_corner` is measured from the sheet DXF's 0,0 corner, the corner at the least
+/// X and least Y. The work zero is the sheet's corner at the most X and least Y, so
+/// X = centre X - length and Y = centre Y. The width is not needed for the X and Y values.
+pub fn part_boxes(features: &Value, length: f64, _width: f64) -> Vec<[f64; 4]> {
     features["chains"]
         .as_array()
         .unwrap()
@@ -83,7 +83,7 @@ pub fn part_boxes(features: &Value, length: f64, width: f64) -> Vec<[f64; 4]> {
         .map(|c| {
             let (cx, cy) = (c["centre_from_sheet_corner"][0].as_f64().unwrap(), c["centre_from_sheet_corner"][1].as_f64().unwrap());
             let (w, h) = (c["size"][0].as_f64().unwrap(), c["size"][1].as_f64().unwrap());
-            let (x, y) = (cx - length / 2.0, cy + width / 2.0);
+            let (x, y) = (cx - length, cy);
             [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]
         })
         .collect()

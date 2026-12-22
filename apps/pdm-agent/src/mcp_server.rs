@@ -942,7 +942,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_cam_sheet_features",
-            "Read a nested sheet DXF as CamCraft will cut it: every contour with its id, layer, role (mount / outline / feature / unknown), depth from the model's layer (MOUNT, OUTLINE and THROUGH = through, DEPTH_<mm> = blind), circle diameter, size and centre; and the sheet template's tools. Use the ids in pdm_cam_sheet_job. Changes nothing.",
+            "Read a nested sheet DXF as CamCraft will cut it: every contour with its id, layer, role (mount / outline / feature / unknown), depth from the model's layer (MOUNT, OUTLINE and THROUGH = through, DEPTH_<mm> = blind), circle diameter, size and centre (the centre of each contour's box in mm from the sheet DXF's 0,0 corner); and the sheet template's tools. Use the ids in pdm_cam_sheet_job. Changes nothing.",
             schema(
                 json!({
                     "dxf": {"type": "string", "description": "The nested sheet DXF, a project path"},
