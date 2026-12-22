@@ -675,7 +675,7 @@ fn router_out(tools: &PdmTools<'_, '_>, given: Option<&str>) -> Result<String, S
     let name = match given {
         Some(out) => out.to_owned(),
         None => {
-            let ext = tools.program_extension.as_deref().ok_or("set cam.program_extension on this CAM runner")?;
+            let ext = tools.program_extension.as_deref().ok_or("set program_extension in the agent settings of this CAM runner (a top-level key, for example program_extension = \"sbp\")")?;
             format!("program.{}", ext.trim_start_matches('.'))
         }
     };
@@ -694,7 +694,8 @@ fn router_plan(tools: &mut PdmTools<'_, '_>, job: &AgentJob, router: &RouterRequ
         return Err("the nest sheet needs a completed mounting-hole layout".into());
     }
     let number = router.sheet_index + 1;
-    let folder = format!("{cfg}/Nests/{}", crate::mcp_server::plain_folder_name(&nest.name, &nest.id));
+    let name = crate::mcp_server::plain_folder_name(&nest.name, &nest.id);
+    let folder = format!("{cfg}/Nests/{name}");
     let dxf = ProjectPath::new(&format!("{folder}/Sheet {number}.dxf"))?;
     if tools.workspace.server().find(&dxf).map_err(|e| e.to_string())?.is_none() {
         tools.change_tool("pdm_nest_sheet_pull", &json!({"nest": nest.id, "sheet": number}), Caller::User)
@@ -713,10 +714,36 @@ fn router_plan(tools: &mut PdmTools<'_, '_>, job: &AgentJob, router: &RouterRequ
     let features = tools.read_tool("pdm_cam_sheet_features", &json!({"dxf": dxf.as_str()}))
         .ok_or("the runner cannot read the sheet's features")??;
     let operations = router_operations(&features, router)?;
-    let base = format!("{folder}/Sheet {number} {}.camproj", job.id);
+    let stem = router_base_name(&name, number, &job.id, tools.program_extension.as_deref())?;
+    let base = format!("{folder}/{stem}.camproj");
     Ok(json!({
         "dxf": dxf.as_str(), "job": base, "mode": "router_3_stage", "operations": operations,
     }))
+}
+
+/// The base file stem of a router job: `<nest name> Sheet <number> <job id>`. The stage jobs and
+/// their programs take their names from it. When `ext` is given, each stage program name must be
+/// a plain program name of at most 120 characters, so a long nest name is refused before the build.
+fn router_base_name(
+    name: &str,
+    number: u32,
+    job_id: &str,
+    ext: Option<&str>,
+) -> Result<String, String> {
+    let stem = format!("{name} Sheet {number} {job_id}");
+    if let Some(ext) = ext {
+        let ext = ext.trim_start_matches('.');
+        for stage in pdm_agent_core::cam::ROUTER_STAGES {
+            let program = format!("{stem}-{stage}.{ext}");
+            if pdm_agent_core::cam::plain_program_name(&program).is_err() {
+                return Err(format!(
+                    "the router program name {program:?} would be {} characters, and a program name has at most 120; give the nest a shorter name",
+                    program.len()
+                ));
+            }
+        }
+    }
+    Ok(stem)
 }
 
 fn router_operations(features: &Value, router: &RouterRequest) -> Result<Vec<Value>, String> {
@@ -1160,6 +1187,29 @@ mod tests {
     }
 
     #[test]
+    fn a_router_base_name_starts_with_the_nest_name() {
+        let id = "3f2c9a1e-7b4d-4c8e-9a1f-0123456789ab";
+        for ext in [Some("sbp"), Some(".sbp"), None] {
+            assert_eq!(
+                router_base_name("PRO-1 3-4in", 1, id, ext).unwrap(),
+                format!("PRO-1 3-4in Sheet 1 {id}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_nest_name_that_makes_a_program_name_too_long_is_refused() {
+        let id = "3f2c9a1e-7b4d-4c8e-9a1f-0123456789ab";
+        let long = "N".repeat(90);
+        let why = router_base_name(&long, 1, id, Some("sbp")).unwrap_err();
+        assert!(why.contains("at most 120"), "{why}");
+        assert!(
+            router_base_name(&long, 1, id, None).is_ok(),
+            "no type, no length check"
+        );
+    }
+
+    #[test]
     fn a_queued_sheet_plan_keeps_project_paths() {
         let root = tempfile::tempdir().unwrap();
         let server = MemoryServer::new();
@@ -1269,6 +1319,34 @@ mod tests {
             let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
             assert_eq!(done.status, "failed");
             assert!(done.last_error.contains("isn't in the PDM"), "{}", done.last_error);
+        });
+    }
+
+    #[test]
+    fn a_router_job_without_a_program_extension_names_the_top_level_key() {
+        let cam_pc = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let router = json!({"nest": "0a1b2c3d-0000-4000-8000-000000000000", "sheet_index": 0, "mount_tool": "m", "inside_tool": "i", "outside_tool": "o"});
+        server
+            .queue_job(SHEET, "cam", &json!({"router": router}))
+            .unwrap();
+        cam_pc_tools(cam_pc.path(), &server, |tools| {
+            let claimed = claim(tools.workspace.server(), &runner_cfg())
+                .unwrap()
+                .unwrap();
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "failed");
+            assert!(
+                done.last_error
+                    .contains("program_extension in the agent settings"),
+                "{}",
+                done.last_error
+            );
+            assert!(
+                !done.last_error.contains("cam.program_extension"),
+                "{}",
+                done.last_error
+            );
         });
     }
 

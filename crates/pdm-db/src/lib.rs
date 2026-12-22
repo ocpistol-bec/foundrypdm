@@ -11645,7 +11645,8 @@ fn relink_skip_reason(c: &RelinkCandidate, target_seq: i32) -> Option<&'static s
 /// `to_version_id` gets a new version of its own: the next revision of its head (the same bytes,
 /// the same major version), whose references are the head's references with every reference to
 /// `item_id` replaced by `to_version_id` (merged per version: one row per referenced version,
-/// the kind of the strongest use — drawing over assembly over model — and the counts summed).
+/// `assembly` if one use is, else `model` if one is, else `drawing`, and its count the uses that
+/// are not drawings, or the drawings when the item is only drawn, as the agent counts them).
 /// The unresolved references, the measurements, the thumbnail and the derived exports carry over
 /// as they are: the bytes do not change. Each item is one transaction, and its row is locked
 /// first, so a head that moves meanwhile is re-checked and the item skipped as `changed` when it
@@ -11834,17 +11835,19 @@ async fn relink_one(
         return Ok(Err("changed"));
     };
     // The references: every reference to the impacted item points at the target version, merged
-    // per version (one row per referenced version, the strongest kind and the summed counts).
+    // per version. A use as an assembly or a model wins over a drawing. The rows have no order, so
+    // assembly wins over model, as before. The count is the uses that are not drawings, or the
+    // drawings when the item is only drawn: a drawing of a placed part adds nothing (#221).
     // Every other reference carries over as it was.
     sqlx::query(
         "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
          SELECT $1, t.to_id,
                 CASE WHEN t.to_id = $3 THEN
-                        CASE WHEN bool_or(t.kind = 'drawing') THEN 'drawing'
-                             WHEN bool_or(t.kind = 'assembly') THEN 'assembly'
-                             ELSE 'model' END
+                        CASE WHEN bool_or(t.kind = 'assembly') THEN 'assembly'
+                             WHEN bool_or(t.kind = 'model') THEN 'model'
+                             ELSE 'drawing' END
                      ELSE max(t.kind) END,
-                SUM(t.occ)::int
+                COALESCE(SUM(t.occ) FILTER (WHERE t.kind <> 'drawing'), SUM(t.occ))::int
            FROM (SELECT CASE WHEN uf.item_id = $4 THEN $3 ELSE r.to_version_id END AS to_id,
                         r.kind, r.occurrences AS occ
                    FROM version_references r
@@ -20370,6 +20373,99 @@ mod impact_relink_db_tests {
         assert!(matches!(clash, Err(PdmError::Conflict(_))), "{clash:?}");
         let blank = update_item(&pool, asm2.id, org.id, None, Some("  "), None, None).await;
         assert!(matches!(blank, Err(PdmError::Validation(_))), "{blank:?}");
+        Ok(())
+    }
+
+    /// A re-link merges the uses of one item into one row: a use as a part or an assembly wins over a
+    /// drawing, and the count is the placements, or the drawings when the item is only drawn.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn relink_keeps_a_placed_part_as_a_part() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("relink-kind-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rk@test.invalid", "RK", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RK", "").await?;
+        let part = create_item(&pool, org.id, project.id, None, "RK-PIN-1", "Pin", "BE", None).await?;
+        let nut = create_item(&pool, org.id, project.id, None, "RK-NUT-1", "Nut", "BE", None).await?;
+        let asm_a = create_item(&pool, org.id, project.id, None, "RK-ASM-A", "Assembly A", "BE", None).await?;
+        let asm_b = create_item(&pool, org.id, project.id, None, "RK-ASM-B", "Assembly B", "BE", None).await?;
+        let asm_c = create_item(&pool, org.id, project.id, None, "RK-ASM-C", "Assembly C", "BE", None).await?;
+
+        // One file per item.
+        let part_file = ensure_file(&pool, part.id, "pin.sc", "application/octet-stream").await?;
+        let nut_file = ensure_file(&pool, nut.id, "nut.sc", "application/octet-stream").await?;
+        let asm_a_file = ensure_file(&pool, asm_a.id, "asm-a.sc", "application/octet-stream").await?;
+        let asm_b_file = ensure_file(&pool, asm_b.id, "asm-b.sc", "application/octet-stream").await?;
+        let asm_c_file = ensure_file(&pool, asm_c.id, "asm-c.sc", "application/octet-stream").await?;
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move { upload_blob(&pool, org.id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+        // Two versions of the part, one version of the nut, and one version of each assembly.
+        let pv1 = create_version(&pool, part_file.id, blob(1).await?, editor.id, "", None, "", false).await?;
+        let pv2 = create_version(&pool, part_file.id, blob(2).await?, editor.id, "", Some(pv1.id), "", true).await?;
+        let nv1 = create_version(&pool, nut_file.id, blob(3).await?, editor.id, "", None, "", false).await?;
+        let av = create_version(&pool, asm_a_file.id, blob(4).await?, editor.id, "", None, "", false).await?;
+        let bv = create_version(&pool, asm_b_file.id, blob(5).await?, editor.id, "", None, "", false).await?;
+        let cv = create_version(&pool, asm_c_file.id, blob(6).await?, editor.id, "", None, "", false).await?;
+        // Assembly A places the part twice as a model and draws v2 and the nut once each.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(av.id).bind(pv1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(av.id).bind(pv2.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(av.id).bind(nv1.id).execute(&pool).await?;
+        // Assembly B only draws the part, in v1 and v2.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(bv.id).bind(pv1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(bv.id).bind(pv2.id).execute(&pool).await?;
+        // Assembly C places the part once in v1 and three times as an assembly in v2.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 1)")
+            .bind(cv.id).bind(pv1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'assembly', 3)")
+            .bind(cv.id).bind(pv2.id).execute(&pool).await?;
+
+        // A new major version of the part, then re-link every user at once.
+        let pv3 = create_version(&pool, part_file.id, blob(7).await?, editor.id, "", Some(pv2.id), "", true).await?;
+        let outcome = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        assert_eq!(outcome.target.version_id, pv3.id);
+        assert_eq!(outcome.relinked.len(), 3, "{:?}", outcome.skipped);
+        assert!(outcome.skipped.is_empty());
+
+        // Assembly A: the model of v1 wins over the drawing of v2, so the count is the two placements.
+        // The reference to the nut is another item, so it carries over as it was.
+        let head_a = get_head_version(&pool, asm_a_file.id).await?.ok_or("asm_a head")?;
+        let refs_a = version_reference_page(&pool, org.id, head_a.id, true, 0, 10).await?;
+        assert_eq!(refs_a.0.len(), 2);
+        let part_a = refs_a.0.iter().find(|r| r.version_id == pv3.id).ok_or("the part in asm_a")?;
+        assert_eq!(part_a.kind, "model");
+        assert_eq!(part_a.occurrences, 2);
+        let nut_a = refs_a.0.iter().find(|r| r.version_id == nv1.id).ok_or("the nut in asm_a")?;
+        assert_eq!(nut_a.kind, "drawing");
+        assert_eq!(nut_a.occurrences, 1);
+
+        // Assembly B: an item that is only drawn stays a drawing, with the drawings summed.
+        let head_b = get_head_version(&pool, asm_b_file.id).await?.ok_or("asm_b head")?;
+        let refs_b = version_reference_page(&pool, org.id, head_b.id, true, 0, 10).await?;
+        assert_eq!(refs_b.0.len(), 1);
+        let part_b = refs_b.0.iter().find(|r| r.version_id == pv3.id).ok_or("the part in asm_b")?;
+        assert_eq!(part_b.kind, "drawing");
+        assert_eq!(part_b.occurrences, 2);
+
+        // Assembly C: an assembly wins over a model, so the count is the placements summed (1 + 3).
+        let head_c = get_head_version(&pool, asm_c_file.id).await?.ok_or("asm_c head")?;
+        let refs_c = version_reference_page(&pool, org.id, head_c.id, true, 0, 10).await?;
+        assert_eq!(refs_c.0.len(), 1);
+        let part_c = refs_c.0.iter().find(|r| r.version_id == pv3.id).ok_or("the part in asm_c")?;
+        assert_eq!(part_c.kind, "assembly");
+        assert_eq!(part_c.occurrences, 4);
         Ok(())
     }
 }

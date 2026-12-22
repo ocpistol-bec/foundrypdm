@@ -223,8 +223,10 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   head version and must be a version of this item, else `422`. Every item whose head version uses an
   older version of the item gets a new version of its own: the next revision of its head (the same
   bytes, the same major version), whose references are the head's references with every reference to
-  this item replaced by `to_version_id` — merged per version, one row per referenced version, the
-  kind of the strongest use (drawing over assembly over model) and the counts summed. The unresolved
+  this item replaced by `to_version_id` — merged per version, one row per referenced version. A
+  merged row is `assembly` if one of the uses is, else `model` if one is, else `drawing`. Its count
+  is the sum of the uses that are not `drawing`, or of the drawings if the item is only drawn, as at
+  check-in. The unresolved
   references, the measurements, the thumbnail and the derived exports carry over: the bytes do not
   change. Versions never change, so a re-link never edits an old version; it makes the next one.
   `item_ids`, when given, restricts the request to those items — each must be a user of the item,
