@@ -1734,6 +1734,7 @@ pub fn plain_program_name(name: &str) -> Result<&str, CamError> {
 /// the nest sidecar (`<sheet stem>.nest`), beside the sheet DXF the job was built from. A name that already
 /// starts with the nest name (any case) is kept. Any other job keeps the name as given. A name that
 /// is not a plain file name once the nest name is in front is refused, and the message says why.
+/// A router stage job's program is named after the stage job itself, which starts with the nest name when the CAM queue built the job.
 pub fn sheet_program_name(ws: &Workspace, job: &ProjectPath, name: &str) -> Result<String, CamError> {
     let root = ws.root();
     let records = CamRecords::load(root)?;

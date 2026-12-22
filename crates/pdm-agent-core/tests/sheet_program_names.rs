@@ -120,3 +120,21 @@ fn a_nest_name_that_cannot_be_in_a_program_name_is_refused_by_name() {
         other => panic!("want a refusal naming the nest, got {other:?}"),
     }
 }
+
+#[test]
+fn a_router_stage_program_takes_the_stage_job_name() {
+    let (root, server) = (tempfile::tempdir().unwrap(), MemoryServer::new());
+    bed(root.path(), true, Some(&sidecar("PRJ-000001 1in")));
+    // The router stage job, as the CAM queue names it: the nest name starts its base name.
+    let stage_job = "CAM/Nests/PRJ-000001 1in/PRJ-000001 1in Sheet 1 0000-3-outside.camproj";
+    let mut records = CamRecords::load(root.path()).unwrap();
+    let mut record = records.sheets.remove(&p(JOB).key()).unwrap();
+    record.job = p(stage_job);
+    record.built = json!({"stage": 3});
+    records.sheets.insert(p(stage_job).key(), record);
+    records.save(root.path()).unwrap();
+    assert_eq!(
+        name_for(root.path(), &server, stage_job, "program.sbp").unwrap(),
+        "PRJ-000001 1in Sheet 1 0000-3-outside.sbp"
+    );
+}
