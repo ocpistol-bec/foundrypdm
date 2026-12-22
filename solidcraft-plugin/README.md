@@ -170,3 +170,5 @@ This test needs no network and no sign-in. It uses these folders and files:
 ## License
 
 MIT. See `LICENSE` in the repo root.
+
+`wit/plugin.wit` is a copy of `crates/craft-plugin/wit/plugin.wit` from SolidCraft v0.65.0. SolidCraft is under MIT OR Apache-2.0. This copy is used under the MIT licence, and `wit/LICENSE-MIT` holds its notice.
