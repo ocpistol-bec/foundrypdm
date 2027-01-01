@@ -30,6 +30,12 @@ Foundry PDM server. Dates are UTC.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **Portal: unsaved edits are tracked on item details and guarded on navigation.** The item Overview
+  Details card now tracks changes to description, folder, and owner against their saved values,
+  shows an "Unsaved changes" status with a right-aligned **Save details** button (disabled until
+  changed) and **Discard** action, and hides the edit inputs for non-editors. Leaving a page,
+  switching item tabs, refreshing, or using browser Back/Forward with unsaved edits (on item
+  details, settings, or tool details) now asks to confirm before discarding changes.
 - **The nest keeps the shape of each arc.** The sheet DXF had a wrong centre and radius for each arc
   that is not a full circle, such as a round corner or the round end of a slot. Programs made from
   such a sheet cut a wrong shape. Lines and full circles were right. An arc that runs clockwise in
