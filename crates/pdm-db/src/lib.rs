@@ -4318,29 +4318,34 @@ struct TextSearchSql {
 }
 
 /// Every word must match, each in any field: part number, file name, description (also by its
-/// English word stem) or, with `in_properties`, a property value.
+/// English word stem) or, with `in_properties`, a property value. Stop words (`the`, `for`) are left
+/// out, unless the text holds nothing else.
 fn text_search_sql(text: u32, words: u32, in_properties: bool) -> TextSearchSql {
     // The bare words and their stems come from subqueries that run once, not once per item.
     let once = |expr: &str| {
-        format!("(SELECT array_agg({expr} ORDER BY o) FROM unnest(${words}::text[]) WITH ORDINALITY u(x, o))")
+        format!(
+            "(SELECT array_agg({expr} ORDER BY o) FROM (
+                 SELECT x, o, q, stop, bool_and(stop) OVER () AS only_stops FROM (
+                     SELECT x, o, q, numnode(q) = 0 AND x ~ '^[[:alpha:]]+$' AS stop
+                     FROM unnest(${words}::text[]) WITH ORDINALITY u(x, o),
+                          plainto_tsquery('english', x) q) a) b
+                 WHERE only_stops OR NOT stop)"
+        )
     };
     let w = format!(
         "unnest({}, {}) AS w(word, stem)",
         once(&search_bare("x")),
-        once("plainto_tsquery('english', x)")
+        once("q")
     );
     let in_name = "(strpos(st.pn, w.word) > 0 OR strpos(st.file, w.word) > 0)";
     let in_item = format!("({in_name} OR strpos(st.descr, w.word) > 0)");
     let stem = "i.search_tsv @@ w.stem";
     // The values of scalars only, and not the ids that an export connector keeps.
-    let property = format!(
-        "p.item_id = i.id AND jsonb_typeof(p.value) IN ('string', 'number')
-           AND p.prop_key NOT LIKE 'export.%'
-           AND strpos({}, w.word) > 0",
-        search_bare("p.value #>> '{}'")
-    );
+    let searched = "p.item_id = i.id AND jsonb_typeof(p.value) IN ('string', 'number')
+           AND p.prop_key NOT LIKE 'export.%'";
+    let in_value = format!("strpos({}, w.word) > 0", search_bare("p.value #>> '{}'"));
     let in_property = if in_properties {
-        format!("OR EXISTS (SELECT 1 FROM properties p WHERE {property})")
+        format!("OR EXISTS (SELECT 1 FROM properties p WHERE {searched} AND {in_value})")
     } else {
         String::new()
     };
@@ -4356,11 +4361,7 @@ fn text_search_sql(text: u32, words: u32, in_properties: bool) -> TextSearchSql 
             search_bare("i.description"),
             search_bare("coalesce((SELECT f.filename FROM files f WHERE f.item_id = i.id LIMIT 1), '')"),
         ),
-        // The last condition keeps stop words harmless: "the bracket" finds a bracket.
-        matches: format!(
-            "({} OR i.search_tsv @@ plainto_tsquery('english', ${text}))",
-            all_words(&format!("{in_item} OR {stem} {in_property}"))
-        ),
+        matches: all_words(&format!("{in_item} OR {stem} {in_property}")),
         rank: format!(
             "CASE WHEN st.pn = {whole} THEN 0
                   WHEN starts_with(st.pn, {whole}) THEN 1
@@ -4373,8 +4374,8 @@ fn text_search_sql(text: u32, words: u32, in_properties: bool) -> TextSearchSql 
         matched_properties: if in_properties {
             format!(
                 "(SELECT jsonb_object_agg(p.prop_key, p.value) FROM properties p
-                   WHERE EXISTS (SELECT 1 FROM {w}
-                       WHERE {property} AND NOT ({in_item} OR {stem})))"
+                   WHERE {searched} AND EXISTS (SELECT 1 FROM {w}
+                       WHERE {in_value} AND NOT ({in_item} OR {stem})))"
             )
         } else {
             "NULL::jsonb".to_string()
@@ -4573,6 +4574,17 @@ pub async fn list_items_paginated(
         _ => format!("{sort_col} {sort_dir}"),
     };
 
+    // One transaction for both queries, so that the setting below ends with them.
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    if text_search.is_some() {
+        // In a large vault Postgres would compile the text search (JIT), which takes longer than
+        // running it: about 1 s of 1.3 s with 20,000 items.
+        sqlx::query("SET LOCAL jit = off")
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    }
+
     let count_sql = format!("SELECT count(*)::bigint {from_part} WHERE {where_sql}");
     let mut total_q = sqlx::query_scalar::<_, i64>(&count_sql);
     total_q = total_q.bind(org_id);
@@ -4610,7 +4622,7 @@ pub async fn list_items_paginated(
             SearchFilterParam::Uuid(u) => total_q.bind(*u),
         };
     }
-    let total: i64 = total_q.fetch_one(pool).await.map_err(PdmError::Db)?;
+    let total: i64 = total_q.fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
 
     let data_sql = format!(
         "{columns}{search_column} {from_part} WHERE {where_sql} ORDER BY {order_by} \
@@ -4656,9 +4668,10 @@ pub async fn list_items_paginated(
     let items = query
         .bind(i64::from(limit))
         .bind(i64::from(offset))
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
     let has_more = i64::from(offset) + i64::try_from(items.len()).unwrap_or(i64::MAX) < total;
 
     Ok(Paginated {

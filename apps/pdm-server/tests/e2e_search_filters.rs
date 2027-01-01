@@ -534,6 +534,28 @@ async fn e2e_search_text() {
     assert!(body["results"][0].get("matched_properties").is_none(), "{body}");
     // Word stems and stop words match as before.
     assert_eq!(found("the%20spacers").await.0, vec![plain.clone()]);
+    // A stop word does not count: not as a missing word, not in the order, and not as a match in a
+    // property ("weatherproof"). On its own it is text like any other.
+    set_property(&client, &token, &plain, "coating", json!("weatherproof"), "text").await;
+    let (ids, body) = found("the%20spacers").await;
+    assert_eq!(ids, vec![plain.clone()], "{body}");
+    assert!(body["results"][0].get("matched_properties").is_none(), "{body}");
+    assert_eq!(found("the%206061").await.0, vec![bracket.clone()]);
+    assert_eq!(found("for%20pi4case").await.0, vec![bracket.clone()]);
+    let (mut ids, body) = found("the").await;
+    ids.sort();
+    let mut want = vec![lid.clone(), plain.clone()];
+    want.sort();
+    assert_eq!(ids, want, "{body}");
+    // "the gadgets" is in the description (by its stem) of one item and in a property of another,
+    // newer one: the description comes first.
+    let described = new_item(&client, &token, &project_id, "Gadget").await;
+    let noted = new_item(&client, &token, &project_id, "Holder").await;
+    set_property(&client, &token, &noted, "fits", json!("gadgets"), "text").await;
+    checkout(&client, &token, &noted).await;
+    let sha = upload(&client, &token, b"search text c").await;
+    checkin(&client, &token, &noted, &sha, "holder.step", Value::Null).await;
+    assert_eq!(found("the%20gadgets").await.0, vec![described, noted]);
 
     // Best match first: the exact part number before an item that only mentions it.
     let (_, _, all) = search_ids(&client, &token, &project).await;

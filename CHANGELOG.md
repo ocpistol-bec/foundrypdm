@@ -40,6 +40,14 @@ Foundry PDM server. Dates are UTC.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **Search: stop words, sorting and speed.**
+  - English stop words (`the`, `for`) no longer count as search words, unless the text holds nothing
+    else. Before, `the 6061` found nothing, `the spacers` listed a match in the description as low as
+    one in a property, and the result could name a property only because its value contains "the".
+  - On the Items page, a list sorted by the Name or Owner heading stayed in that order when a filter
+    text was typed, although the sort field showed **Best match**.
+  - A text search in a large vault is faster. Postgres spent most of the time compiling the query
+    (JIT), which is now off for text searches.
 - **Portal: unsaved edits are tracked on item details and guarded on navigation.** The item Overview
   Details card now tracks changes to description, folder, and owner against their saved values,
   shows an "Unsaved changes" status with a right-aligned **Save details** button (disabled until
