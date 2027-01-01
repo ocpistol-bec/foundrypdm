@@ -6,6 +6,10 @@ metadata, a web portal, and CAD connectors (including Onshape → manufacturing)
 **Docker setup:** this file. **Windows, macOS, and Linux packages:** [`docs/installation.md`](docs/installation.md). Advanced options: [`docs/docker-server.md`](docs/docker-server.md).
 **What changed:** [`CHANGELOG.md`](CHANGELOG.md). **Contributing:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — issues and pull requests are welcome.
 
+![Foundry PDM portal dashboard — sidebar navigation, activity feed, recently changed items and project cards (sample data)](docs/ui-screenshot.png)
+
+*The portal dashboard, shown with sample data.*
+
 ---
 
 ## Set up a Docker server
