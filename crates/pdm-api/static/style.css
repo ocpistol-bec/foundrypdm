@@ -608,6 +608,12 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 .dmeta { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:6px 18px;
   font-size:var(--fs-base); margin:8px 0 14px; }
 .dmeta .k { color:var(--dim); display:inline-block; min-width:110px; }
+.detail-edit { margin-top:var(--sp-3); padding-top:var(--sp-3); border-top:1px solid var(--line); }
+.detail-field { display:flex; flex-direction:column; gap:var(--sp-1); flex:1 1 11rem; min-width:0; }
+.detail-field label { font-size:var(--fs-sm); color:var(--dim); }
+.detail-field input, .detail-field select { width:100%; }
+.detail-actions { justify-content:space-between; margin-top:var(--sp-2-5); }
+.detail-actions-btns { display:flex; gap:var(--sp-2); align-items:center; margin-left:auto; }
 .tabs { display:flex; gap:var(--sp-0-5); border-bottom:2px solid var(--line); margin:var(--sp-2-5) 0 var(--sp-3-5);
   overflow-x:auto; }
 .tab { padding:7px var(--sp-3-5); font-size:var(--fs-base); color:var(--dim); cursor:pointer;

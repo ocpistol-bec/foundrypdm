@@ -1572,6 +1572,7 @@ const LEGACY_NAME = { files:"items", parts:"items", tasks:"approvals" };
 const NAV_NAMES = ["dashboard","projects","explorer","items","search","mfg","machines","tools",
   "post-processors","sheet-metal","laser-nests","jobs","approvals","activity","bom","system","settings","admin","menu"];
 function go(name, extra){
+  if (unsavedEdits()){ confirmDiscardEdits().then(ok => { if (ok) go(name, extra); }); return; }
   name = LEGACY_NAME[name] || name;
   ROUTE = { name, origin: name };
   if (extra) Object.assign(ROUTE, extra);
@@ -1699,7 +1700,19 @@ function skipToContent(e){
 }
 function onHashNav(){
   const r = routeFromHash();
-  if (!r || sameRoute(r)) return;
+  if (!r || sameRoute(r) || DISCARD_PROMPT) return;
+  if (unsavedEdits()){
+    const stayHash = routeToHash(ROUTE);
+    confirmDiscardEdits().then(ok => {
+      if (ok){
+        ROUTE = r;
+        syncNav(); render(true);
+      } else if (stayHash && location.hash !== stayHash){
+        history.replaceState(null, "", stayHash);
+      }
+    });
+    return;
+  }
   ROUTE = r;
   syncNav(); render(true);
 }
@@ -2475,6 +2488,7 @@ function kbdKeys(e){
 }
 // Item page "Back": return to the exact list (filters, sort, page) it was opened from.
 function leaveDetail(){
+  if (unsavedEdits()){ confirmDiscardEdits().then(ok => { if (ok) leaveDetail(); }); return; }
   const r = ROUTE._back ? routeFromHash(ROUTE._back) : null;
   if (r){ ROUTE = r; syncNav(); render(true); pushHash(); return; }
   go(ROUTE.origin || "dashboard", { pid: ROUTE._epid || undefined });
@@ -9198,7 +9212,31 @@ function unsavedEdits(){
   return !!document.querySelector("#view [data-section].dirty") ||
     (ROUTE.name === "tool" && !!(TOOL.draft && TOOL.draft.dirty));
 }
+// Kept directly after unsavedEdits: the UI test harnesses extract a function up
+// to the next function definition, so this must stay in unsavedEdits' slice
+// for guardUnsavedEdits to see it.
 let UNSAVED_GUARD = false;
+function clearUnsavedEdits(){
+  document.querySelectorAll("#view [data-section].dirty").forEach(sec => setSectionState(sec, ""));
+  if (TOOL.draft) TOOL.draft.dirty = false;
+}
+let DISCARD_PROMPT = null;
+async function confirmDiscardEdits(){
+  if (!unsavedEdits()) return true;
+  if (DISCARD_PROMPT) return DISCARD_PROMPT;
+  DISCARD_PROMPT = (async () => {
+    const ok = await openModal(
+      "Leave with unsaved changes?",
+      [],
+      { label: "Discard changes", cancelLabel: "Keep editing", danger: true },
+      "<p class='modal-note'>Your unsaved changes on this page will be lost.</p>"
+    );
+    if (!ok) return false;
+    clearUnsavedEdits();
+    return true;
+  })().finally(() => { DISCARD_PROMPT = null; });
+  return DISCARD_PROMPT;
+}
 function guardUnsavedEdits(){
   if (UNSAVED_GUARD) return;
   UNSAVED_GUARD = true;
@@ -11427,10 +11465,15 @@ async function viewDetail(v){
     "<div id='dtab'></div>";
   await attachThumbs(v);
   v.querySelectorAll(".tab[data-t]").forEach(t => t.addEventListener("click", () => {
-    DETAIL.tab = t.dataset.t;
-    markTab(t);
-    pushHash();
-    renderDetailTab();
+    if (t.dataset.t === DETAIL.tab) return;
+    const switchTab = () => {
+      DETAIL.tab = t.dataset.t;
+      markTab(t);
+      pushHash();
+      renderDetailTab();
+    };
+    if (unsavedEdits()){ confirmDiscardEdits().then(ok => { if (ok) switchTab(); }); return; }
+    switchTab();
   }));
   $("dback").onclick = leaveDetail;
   if ($("dscweb")) $("dscweb").onclick = () => openSolidcraftWeb(id);
@@ -12301,9 +12344,10 @@ async function tabOverview(box){
   ]);
   DETAIL.folderCache = flds.folders || [];
   const list = props.properties || [];
+  const canEdit = isRole("editor");
   box.innerHTML =
     "<div class='grid2'>" +
-      "<div class='card'>" +
+      "<div class='card' data-section='item-details'>" +
         "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Details</h3>" +
         "<div class='dmeta' style='margin:0'>" +
           "<div><span class='k'>Part number</span> <span class='mono'>" + esc(it.part_number) + "</span></div>" +
@@ -12321,25 +12365,47 @@ async function tabOverview(box){
           "<div><span class='k'>Created</span> " + fmtDate(it.created_at) + "</div>" +
           "<div><span class='k'>Modified</span> " + fmtTime(it.modified_at) +
             (it.modified_by ? " by " + esc(it.modified_by) : "") + "</div>" +
+          (!canEdit ? "<div><span class='k'>Description</span> " + esc(it.description || "—") + "</div>" : "") +
         "</div>" +
-        "<div class='row'><input id='od' value='" + esc(it.description || "") + "' placeholder='description' style='flex:1'></div>" +
-        "<div class='row'>" +
-          "<select id='ofolder'><option value=''> (no folder)</option>" +
-            DETAIL.folderCache.map(f => "<option value='" + f.id + "'" +
-              (f.id === it.folder_id ? " selected" : "") + ">" + esc(f.name) + "</option>").join("") +
-          "</select>" +
-          "<select id='oowner'><option value=''> (keep owner)</option>" +
-            USERS.map(u => "<option value='" + u.id + "'" +
-              (u.id === it.owner_id ? " selected" : "") + ">" +
-              esc(u.display_name || u.email) + "</option>").join("") +
-          "</select>" +
-          "<button id='osave' class='small'>Save</button>" +
-        "</div>" +
+        (canEdit
+          ? "<div class='detail-edit'>" +
+              "<div class='row'>" +
+                "<div class='detail-field'>" +
+                  "<label for='od'>Description</label>" +
+                  "<input id='od' value='" + esc(it.description || "") + "' placeholder='e.g. Left mounting bracket'>" +
+                "</div>" +
+              "</div>" +
+              "<div class='row'>" +
+                "<div class='detail-field'>" +
+                  "<label for='ofolder'>Folder</label>" +
+                  "<select id='ofolder'><option value=''>(no folder)</option>" +
+                    DETAIL.folderCache.map(f => "<option value='" + f.id + "'" +
+                      (f.id === it.folder_id ? " selected" : "") + ">" + esc(f.name) + "</option>").join("") +
+                  "</select>" +
+                "</div>" +
+                "<div class='detail-field'>" +
+                  "<label for='oowner'>Owner</label>" +
+                  "<select id='oowner'><option value=''>(keep owner)</option>" +
+                    USERS.map(u => "<option value='" + u.id + "'" +
+                      (u.id === it.owner_id ? " selected" : "") + ">" +
+                      esc(u.display_name || u.email) + "</option>").join("") +
+                  "</select>" +
+                "</div>" +
+              "</div>" +
+              "<div class='row detail-actions'>" +
+                unsavedHTML() +
+                "<div class='detail-actions-btns'>" +
+                  "<button id='odiscard' type='button' class='small' hidden>Discard</button>" +
+                  "<button id='osave' type='button' class='small' disabled title='No unsaved changes'>Save details</button>" +
+                "</div>" +
+              "</div>" +
+            "</div>"
+          : "") +
       "</div>" +
       "<div class='card'>" +
         "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Properties</h3>" +
         "<table style='margin:0 0 8px'><tbody>" +
-          propertyRows(list, isRole("editor")) +
+          propertyRows(list, canEdit) +
         "</tbody></table>" +
         "<div class='row'>" +
           "<input id='pk' placeholder='key' style='width:140px'>" +
@@ -12349,18 +12415,72 @@ async function tabOverview(box){
         "</div>" +
       "</div>" +
     "</div>";
-  $("osave").onclick = async () => {
-    const body = { description: $("od").value };
-    const fid = $("ofolder").value, oid = $("oowner").value;
-    if (fid) body.folder_id = fid;
-    else if (it.folder_id) body.folder_id = null;
-    if (oid) body.owner_id = oid;
-    try {
-      await api("PUT", "/items/" + it.id, body);
-      toast("Saved", "ok");
-      CUR_RELOAD && CUR_RELOAD();
-    } catch(e){ toast("Save: " + e.message, "err"); }
-  };
+  if (canEdit){
+    const detailsSec = box.querySelector("[data-section='item-details']");
+    const od = $("od"), ofolder = $("ofolder"), oowner = $("oowner");
+    const osave = $("osave"), odiscard = $("odiscard");
+    const readDetails = () => ({
+      description: od.value,
+      folder_id: ofolder.value,
+      owner_id: oowner.value,
+    });
+    let savedDetails = readDetails();
+    let detailsSaving = false;
+    const isDetailsDirty = () => {
+      const cur = readDetails();
+      return cur.description !== savedDetails.description ||
+        cur.folder_id !== savedDetails.folder_id ||
+        cur.owner_id !== savedDetails.owner_id;
+    };
+    const syncDetailsState = stateAfterSave => {
+      const dirty = isDetailsDirty();
+      setSectionState(detailsSec, dirty ? "unsaved" : (stateAfterSave || ""));
+      osave.disabled = detailsSaving || !dirty;
+      if (!detailsSaving && !dirty) osave.title = "No unsaved changes";
+      else osave.removeAttribute("title");
+      odiscard.hidden = !dirty;
+      odiscard.disabled = detailsSaving;
+    };
+    [od, ofolder, oowner].forEach(el => {
+      el.addEventListener("input", () => syncDetailsState());
+      el.addEventListener("change", () => syncDetailsState());
+    });
+    syncDetailsState();
+    guardUnsavedEdits();
+    odiscard.onclick = () => {
+      if (detailsSaving) return;
+      od.value = savedDetails.description;
+      ofolder.value = savedDetails.folder_id;
+      oowner.value = savedDetails.owner_id;
+      syncDetailsState();
+    };
+    osave.onclick = async () => {
+      if (detailsSaving || !isDetailsDirty()) return;
+      const snapshot = readDetails();
+      const body = { description: snapshot.description };
+      if (snapshot.folder_id) body.folder_id = snapshot.folder_id;
+      else if (it.folder_id) body.folder_id = null;
+      if (snapshot.owner_id) body.owner_id = snapshot.owner_id;
+      detailsSaving = true;
+      osave.disabled = true;
+      osave.textContent = "Saving…";
+      odiscard.disabled = true;
+      try {
+        await api("PUT", "/items/" + it.id, body);
+        savedDetails = snapshot;
+        detailsSaving = false;
+        osave.textContent = "Save details";
+        syncDetailsState("saved");
+        toast("Details saved", "ok");
+        if (!isDetailsDirty() && CUR_RELOAD) CUR_RELOAD();
+      } catch(e){
+        detailsSaving = false;
+        osave.textContent = "Save details";
+        syncDetailsState();
+        toast("Could not save details: " + e.message, "err");
+      }
+    };
+  }
   box.querySelectorAll("[data-prop-del]").forEach(b => b.onclick = async () => {
     const p = list[Number(b.dataset.propDel)];
     if (!p) return;
@@ -14561,8 +14681,11 @@ function liveBarHide(){
     paintTasks(TASKS.jobs);
   });
   setInterval(refreshTasks, 3000);
-  $("refreshbtn").onclick = () => (CUR_RELOAD ? CUR_RELOAD() : render(true));
-  $("refreshbtn").addEventListener("click", () => liveBarHide());
+  $("refreshbtn").onclick = () => {
+    const reload = () => { liveBarHide(); CUR_RELOAD ? CUR_RELOAD() : render(true); };
+    if (unsavedEdits()){ confirmDiscardEdits().then(ok => { if (ok) reload(); }); return; }
+    reload();
+  };
   const autoRefresh = document.createElement("button");
   autoRefresh.id = "autorefreshbtn";
   autoRefresh.className = "small";

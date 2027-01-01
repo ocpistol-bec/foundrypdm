@@ -587,3 +587,248 @@ test("nest create panel carries per-line + sheet options into the body", async (
   assert.equal(b.stock_width_mm, 48, "primary sheet = first definition");
   assert.equal(b.stock_height_mm, 96);
 });
+
+function makeClassList(initial = []){
+  const set = new Set(initial);
+  return {
+    add: c => set.add(c),
+    remove: c => set.delete(c),
+    contains: c => set.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) { if (set.has(c)) set.delete(c); else set.add(c); return set.has(c); }
+      if (force) set.add(c); else set.delete(c);
+      return force;
+    },
+  };
+}
+
+function makeField(initialValue = ""){
+  const listeners = {};
+  return {
+    value: initialValue,
+    disabled: false,
+    hidden: false,
+    textContent: "",
+    title: "",
+    classList: makeClassList(),
+    removeAttribute(name){ if (name === "title") this.title = ""; },
+    addEventListener(type, fn){ (listeners[type] ||= []).push(fn); },
+    fire(type){ for (const fn of listeners[type] || []) fn({ target: this }); },
+  };
+}
+
+test("item overview details tracks dirty state, toggles Save/Discard, and saves", async () => {
+  const od = makeField("Internal Electronics Shelf");
+  const ofolder = makeField("f1");
+  const oowner = makeField("u1");
+  const osave = makeField("");
+  osave.disabled = true; osave.textContent = "Save details";
+  const odiscard = makeField("");
+  odiscard.hidden = true;
+  const padd = makeField("");
+  const statusEl = makeField("");
+  const detailsSec = {
+    classList: makeClassList(),
+    querySelector: sel => sel === ".sec-state" ? statusEl : null,
+  };
+  const byId = { od, ofolder, oowner, osave, odiscard, padd };
+  const calls = [], toasts = [];
+  let reloaded = 0, guarded = 0;
+
+  const box = {
+    innerHTML: "",
+    querySelector: sel => sel === "[data-section='item-details']" ? detailsSec : null,
+    querySelectorAll: () => [],
+  };
+  const context = loadFunctions(["setSectionState", "unsavedHTML", "tabOverview"], {
+    DETAIL: {
+      data: {
+        item: {
+          id: "it-1", part_number: "ENC-4002", project_id: "p1",
+          description: "Internal Electronics Shelf", folder_id: "f1", owner_id: "u1",
+          owner_name: "Bob", lifecycle_state: "wip", classification: "part",
+        },
+        head_version: null,
+        file: null,
+      },
+      folderCache: null,
+    },
+    PMAP: { p1: { name: "Cabinet Enclosure" } },
+    USERS: [{ id: "u1", display_name: "Bob" }, { id: "u2", display_name: "Alice" }],
+    $: id => byId[id] || null,
+    esc: String,
+    stateBadge: String,
+    versionChangeTag: () => "",
+    bytes: String,
+    kindBadge: () => "",
+    fmtDate: () => "2027-01-01",
+    fmtTime: () => "12:00",
+    propertyRows: () => "",
+    isRole: role => role === "editor",
+    guardUnsavedEdits: () => { guarded++; },
+    CUR_RELOAD: () => { reloaded++; },
+    toast: (msg, kind) => toasts.push([msg, kind]),
+    api: async (method, url, body) => {
+      calls.push([method, url, body]);
+      if (url.endsWith("/folders")) return { folders: [{ id: "f1", name: "Panels" }, { id: "f2", name: "Hardware" }] };
+      if (url.endsWith("/properties")) return { properties: [] };
+      return {};
+    },
+  });
+
+  await context.tabOverview(box);
+  assert.equal(guarded, 1, "registers beforeunload guard");
+  assert.equal(osave.disabled, true, "Save starts disabled when clean");
+  assert.equal(osave.title, "No unsaved changes");
+  assert.equal(odiscard.hidden, true, "Discard starts hidden when clean");
+  assert.equal(detailsSec.classList.contains("dirty"), false);
+
+  // Editing marks dirty and enables Save + Discard.
+  od.value = "Internal Electronics Shelf Rev 2";
+  od.fire("input");
+  assert.equal(detailsSec.classList.contains("dirty"), true);
+  assert.equal(statusEl.textContent, "Unsaved changes");
+  assert.equal(osave.disabled, false);
+  assert.equal(osave.title, "");
+  assert.equal(odiscard.hidden, false);
+
+  // Reverting back to the saved value clears dirty automatically.
+  od.value = "Internal Electronics Shelf";
+  od.fire("input");
+  assert.equal(detailsSec.classList.contains("dirty"), false);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(osave.disabled, true);
+  assert.equal(odiscard.hidden, true);
+
+  // Editing folder and clicking Discard restores the original value.
+  ofolder.value = "f2";
+  ofolder.fire("change");
+  assert.equal(detailsSec.classList.contains("dirty"), true);
+  odiscard.onclick();
+  assert.equal(ofolder.value, "f1");
+  assert.equal(detailsSec.classList.contains("dirty"), false);
+  assert.equal(osave.disabled, true);
+
+  // Editing and clicking Save sends PUT /items/{id}, clears dirty, and reloads.
+  od.value = "Shelf Updated";
+  od.fire("input");
+  await osave.onclick();
+  const put = calls.find(c => c[0] === "PUT" && c[1] === "/items/it-1");
+  assert.ok(put, "PUT /items/it-1 sent");
+  assert.equal(put[2].description, "Shelf Updated");
+  assert.equal(detailsSec.classList.contains("dirty"), false);
+  assert.equal(osave.disabled, true);
+  assert.equal(osave.textContent, "Save details");
+  assert.equal(reloaded, 1);
+});
+
+test("in-app navigation and hash navigation guard unsaved edits with modal confirmation", async () => {
+  let dirty = true;
+  let modalAnswer = null;
+  const modalCalls = [];
+  const rendered = [];
+  const replacedHashes = [];
+  const dirtySec = {
+    classList: makeClassList(["dirty"]),
+    querySelector: () => ({ textContent: "Unsaved changes", classList: makeClassList(["unsaved"]) }),
+  };
+
+  const context = loadFunctions(
+    ["setSectionState", "unsavedEdits", "clearUnsavedEdits", "confirmDiscardEdits", "go", "onHashNav"],
+    {
+      ROUTE: { name: "detail", origin: "items", id: "it-1" },
+      DETAIL: { tab: "overview" },
+      TOOL: { tab: "general", draft: null },
+      LEGACY_NAME: {},
+      DISCARD_PROMPT: null,
+      location: { hash: "#/projects" },
+      history: { replaceState: (_s, _t, h) => replacedHashes.push(h) },
+      document: {
+        querySelector: sel => (sel === "#view [data-section].dirty" && dirty ? dirtySec : null),
+        querySelectorAll: sel => (sel === "#view [data-section].dirty" && dirty ? [dirtySec] : []),
+      },
+      openModal: async (title, fields, opt) => {
+        modalCalls.push({ title, opt });
+        return modalAnswer;
+      },
+      syncNav(){},
+      pushHash(){},
+      render: sk => rendered.push(sk),
+      routeToHash: r => r.name === "detail" ? "#/items/" + r.id : "#/" + r.name,
+      routeFromHash: () => ({ name: "projects", origin: "projects" }),
+      sameRoute: r => r.name === context.ROUTE.name,
+    }
+  );
+  // Keep dirty flag synchronized with clearUnsavedEdits().
+  const origSet = context.setSectionState;
+  context.setSectionState = (sec, state) => {
+    origSet(sec, state);
+    if (state !== "unsaved") dirty = false;
+  };
+
+  // 1. Declining discard blocks go() and keeps current route + dirty state.
+  modalAnswer = null;
+  context.go("projects");
+  await new Promise(r => setImmediate(r));
+  assert.equal(modalCalls.length, 1);
+  assert.equal(modalCalls[0].opt.label, "Discard changes");
+  assert.equal(modalCalls[0].opt.cancelLabel, "Keep editing");
+  assert.equal(modalCalls[0].opt.danger, true);
+  assert.equal(context.ROUTE.name, "detail");
+  assert.equal(rendered.length, 0);
+  assert.equal(dirty, true);
+
+  // 2. Declining discard on browser hash back/forward restores current hash.
+  context.onHashNav();
+  await new Promise(r => setImmediate(r));
+  assert.equal(context.ROUTE.name, "detail");
+  assert.deepEqual(replacedHashes, ["#/items/it-1"]);
+
+  // 3. Confirming discard clears dirty state and completes go().
+  modalAnswer = {};
+  context.go("projects");
+  await new Promise(r => setImmediate(r));
+  assert.equal(dirty, false);
+  assert.equal(context.ROUTE.name, "projects");
+  assert.equal(rendered.length, 1);
+});
+
+test("item overview hides detail edit controls for non-editors", async () => {
+  const padd = makeField("");
+  const box = {
+    innerHTML: "",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const context = loadFunctions(["tabOverview"], {
+    DETAIL: {
+      data: {
+        item: {
+          id: "it-1", part_number: "ENC-4002", project_id: "p1",
+          description: "Internal Electronics Shelf", folder_id: null, owner_id: null,
+          owner_name: "Bob", lifecycle_state: "wip", classification: "part",
+        },
+        head_version: null,
+        file: null,
+      },
+      folderCache: null,
+    },
+    PMAP: { p1: { name: "Cabinet Enclosure" } },
+    USERS: [],
+    $: id => (id === "padd" ? padd : null),
+    esc: String,
+    stateBadge: String,
+    versionChangeTag: () => "",
+    bytes: String,
+    kindBadge: () => "",
+    fmtDate: () => "2027-01-01",
+    fmtTime: () => "12:00",
+    propertyRows: () => "",
+    isRole: () => false,
+    api: async () => ({ folders: [], properties: [] }),
+  });
+
+  await context.tabOverview(box);
+  assert.equal(box.innerHTML.includes("id='osave'"), false);
+  assert.equal(box.innerHTML.includes("Internal Electronics Shelf"), true);
+});
