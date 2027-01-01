@@ -29,7 +29,7 @@ function constArray(name){
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 
 function router(route, hash){
-  const ctx = loadFunctions(["routeToHash", "routeFromHash", "hashQuery", "sameRoute", "detailTabs"], {
+  const ctx = loadFunctions(["textSort", "routeToHash", "routeFromHash", "hashQuery", "sameRoute", "detailTabs"], {
     ROUTE: route, DETAIL: { tab:"overview", revs:[], comments:[], data:null }, TOOL: { tab:"general" },
     location: { hash: hash || "" },
     NAV_NAMES: constArray("NAV_NAMES"), ITEMS_SORTS: constArray("ITEMS_SORTS"),

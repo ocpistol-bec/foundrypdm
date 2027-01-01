@@ -9,6 +9,9 @@
 //!   PDM_E2E_OTHER_ORG_TOKEN   (optional) a token of a second organization, for the
 //!                               cross-organization 404 check
 //!
+//! `e2e_search_text` checks the search text itself: which fields each word matches, what counts as
+//! the same text, the order of the results, and that an outside account searches no properties.
+//!
 //! Every name carries a unique suffix, so the test can run twice on one server. It creates
 //! projects, items, users, properties and versions: run it against a disposable server.
 //!
@@ -465,4 +468,121 @@ async fn e2e_search_filters_property_dates_where_used() {
         .await
         .expect("DELETE empty project");
     assert!(r.status().is_success(), "delete empty project: {}", r.status());
+}
+
+/// The search text: every word must match, each in any field; spaces, `-` and `_` do not count;
+/// the best match comes first; an outside account gets no match from a property value.
+#[tokio::test]
+#[ignore]
+async fn e2e_search_text() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let client = Client::builder().timeout(Duration::from_secs(60)).build().expect("client");
+    let u = uuid::Uuid::new_v4().simple().to_string();
+    let (token, _) = create_editor(&client, &format!("search-text-{u}@test.dev")).await;
+    let r = client
+        .post(format!("{}/projects", base()))
+        .bearer_auth(&token)
+        .json(&json!({ "name": format!("SearchText-{u}") }))
+        .send()
+        .await
+        .expect("POST /projects");
+    assert!(r.status().is_success(), "create project: {}", r.status());
+    let project_id =
+        r.json::<Value>().await.expect("project JSON")["project"]["id"].as_str().expect("project id").to_string();
+    let project = format!("project={project_id}");
+
+    let bracket = new_item(&client, &token, &project_id, "Wall bracket").await;
+    let lid = new_item(&client, &token, &project_id, "Lid for the bracket box").await;
+    let plain = new_item(&client, &token, &project_id, "Spacer 15 mm").await;
+    for (item, name, bytes) in [
+        (&bracket, "PI4_Case-base.step", b"search text a".as_slice()),
+        (&lid, "cover.step", b"search text b".as_slice()),
+    ] {
+        checkout(&client, &token, item).await;
+        let sha = upload(&client, &token, bytes).await;
+        checkin(&client, &token, item, &sha, name, Value::Null).await;
+    }
+    set_property(&client, &token, &bracket, "material", json!(6061), "number").await;
+    set_property(&client, &token, &lid, "finish", json!("Clear-Anodised"), "text").await;
+    set_property(&client, &token, &lid, "export.design_id", json!("zzdesignzz"), "text").await;
+
+    let found = async |q: &str| {
+        let (s, ids, body) = search_ids(&client, &token, &format!("{project}&q={q}")).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {body}");
+        assert_eq!(body["total"], ids.len(), "{q}: the count agrees with the list: {body}");
+        (ids, body)
+    };
+
+    // The file name, whatever separators either side has.
+    for q in ["pi4case", "PI4-CASE", "pi4%20case", "case_base.step"] {
+        assert_eq!(found(q).await.0, vec![bracket.clone()], "{q}");
+    }
+    // A point is not a separator, and % and _ are not wildcards.
+    assert!(found("1.5").await.0.is_empty(), "1.5 is not 15");
+    assert!(found("wa%25et").await.0.is_empty(), "% is a character");
+    // Property values, also across fields; the answer names the property that matched.
+    let (ids, body) = found("bracket%206061").await;
+    assert_eq!(ids, vec![bracket.clone()], "{body}");
+    assert_eq!(body["results"][0]["matched_properties"], json!({ "material": 6061 }), "{body}");
+    assert_eq!(found("clearanodised").await.0, vec![lid.clone()]);
+    assert!(found("bracket%207075").await.0.is_empty(), "every word must match");
+    assert!(found("zzdesignzz").await.0.is_empty(), "the ids of an export connector stay out");
+    let (_, body) = found("spacer").await;
+    assert!(body["results"][0].get("matched_properties").is_none(), "{body}");
+    // Word stems and stop words match as before.
+    assert_eq!(found("the%20spacers").await.0, vec![plain.clone()]);
+
+    // Best match first: the exact part number before an item that only mentions it.
+    let (_, _, all) = search_ids(&client, &token, &project).await;
+    let number = all["results"]
+        .as_array()
+        .and_then(|xs| xs.iter().find(|x| x["id"] == bracket.as_str()))
+        .and_then(|x| x["part_number"].as_str())
+        .expect("part number")
+        .to_string();
+    set_property(&client, &token, &plain, "replaces", json!(number), "text").await;
+    let mention = new_item(&client, &token, &project_id, &format!("Spare for {number}")).await;
+    let want = vec![bracket.clone(), mention.clone(), plain.clone()];
+    assert_eq!(found(&number).await.0, want, "part number, description, property");
+    assert_eq!(found(&format!("{number}&sort=relevance&dir=desc")).await.0, want, "asked for by name");
+    let (ids, _) = found(&format!("{number}&sort=created_at&dir=asc")).await;
+    assert_eq!(ids, vec![bracket.clone(), plain.clone(), mention], "another sort stays as asked");
+
+    // An outside member of the project finds the file name, and no property value.
+    let (outside, outside_id) = create_editor(&client, &format!("search-out-{u}@test.dev")).await;
+    for (method_path, body) in [
+        (format!("/users/{outside_id}/kind"), json!({ "kind": "outside" })),
+        (format!("/projects/{project_id}/members/{outside_id}"), Value::Null),
+    ] {
+        let r = client
+            .put(format!("{}{method_path}", base()))
+            .bearer_auth(admin_token())
+            .json(&body)
+            .send()
+            .await
+            .expect("PUT");
+        assert!(r.status().is_success(), "{method_path}: {}", r.status());
+    }
+    for (q, count) in [("pi4case", 1), ("6061", 0), ("anodised", 0)] {
+        let r = client
+            .get(format!("{}/projects/{project_id}/items?q={q}", base()))
+            .bearer_auth(&outside)
+            .send()
+            .await
+            .expect("GET items");
+        assert!(r.status().is_success(), "outside {q}: {}", r.status());
+        let body = r.json::<Value>().await.expect("items JSON");
+        assert_eq!(body["total"], count, "outside {q}: {body}");
+    }
+
+    let r = client
+        .delete(format!("{}/projects/{project_id}", base()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("DELETE project");
+    assert!(r.status().is_success(), "delete project: {}", r.status());
 }

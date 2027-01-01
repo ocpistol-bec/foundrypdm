@@ -4194,6 +4194,10 @@ pub struct SearchFilters {
     pub modified_by: Option<Uuid>,
     pub used_in: Option<Uuid>,
     pub uses: Option<Uuid>,
+    /// Lets the search text match property values, and names the matching ones in
+    /// `matched_properties`. Off by default: turn it on only for a caller who may read the
+    /// properties of every item in the list (an outside account may not).
+    pub text_in_properties: bool,
 }
 
 /// A page of items with enough metadata for a load-more UI.
@@ -4287,16 +4291,108 @@ fn search_filter_params(filters: &SearchFilters) -> Vec<SearchFilterParam> {
     out
 }
 
+/// SQL for `expr` as the search text compares it: lower case, without spaces, `-` and `_`, so
+/// `pi4case` finds `PI4-Case`. Other characters stay, because `1.5` must not match `15`.
+fn search_bare(expr: &str) -> String {
+    format!("translate(lower({expr}), ' -_', '')")
+}
+
+/// The words of a search text. A word of separators only (`-`) says nothing and is left out.
+fn search_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter(|w| w.chars().any(|c| c != '-' && c != '_'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The SQL parts of a text search: `$text` holds the whole text, `$words` its words.
+struct TextSearchSql {
+    /// Joined after the FROM of `ITEM_SUMMARY_COLUMNS`: the item's own fields, made bare once.
+    join: String,
+    /// The WHERE condition.
+    matches: String,
+    /// Orders the best match first (ascending).
+    rank: String,
+    /// The `matched_properties` column.
+    matched_properties: String,
+}
+
+/// Every word must match, each in any field: part number, file name, description (also by its
+/// English word stem) or, with `in_properties`, a property value.
+fn text_search_sql(text: u32, words: u32, in_properties: bool) -> TextSearchSql {
+    // The bare words and their stems come from subqueries that run once, not once per item.
+    let once = |expr: &str| {
+        format!("(SELECT array_agg({expr} ORDER BY o) FROM unnest(${words}::text[]) WITH ORDINALITY u(x, o))")
+    };
+    let w = format!(
+        "unnest({}, {}) AS w(word, stem)",
+        once(&search_bare("x")),
+        once("plainto_tsquery('english', x)")
+    );
+    let in_name = "(strpos(st.pn, w.word) > 0 OR strpos(st.file, w.word) > 0)";
+    let in_item = format!("({in_name} OR strpos(st.descr, w.word) > 0)");
+    let stem = "i.search_tsv @@ w.stem";
+    // The values of scalars only, and not the ids that an export connector keeps.
+    let property = format!(
+        "p.item_id = i.id AND jsonb_typeof(p.value) IN ('string', 'number')
+           AND p.prop_key NOT LIKE 'export.%'
+           AND strpos({}, w.word) > 0",
+        search_bare("p.value #>> '{}'")
+    );
+    let in_property = if in_properties {
+        format!("OR EXISTS (SELECT 1 FROM properties p WHERE {property})")
+    } else {
+        String::new()
+    };
+    let all_words = |cond: &str| {
+        format!("NOT EXISTS (SELECT 1 FROM {w} WHERE NOT ({cond}))")
+    };
+    let whole = search_bare(&format!("${text}"));
+    TextSearchSql {
+        join: format!(
+            "CROSS JOIN LATERAL (SELECT {} AS pn, {} AS descr,
+                 {} AS file) st",
+            search_bare("i.part_number"),
+            search_bare("i.description"),
+            search_bare("coalesce((SELECT f.filename FROM files f WHERE f.item_id = i.id LIMIT 1), '')"),
+        ),
+        // The last condition keeps stop words harmless: "the bracket" finds a bracket.
+        matches: format!(
+            "({} OR i.search_tsv @@ plainto_tsquery('english', ${text}))",
+            all_words(&format!("{in_item} OR {stem} {in_property}"))
+        ),
+        rank: format!(
+            "CASE WHEN st.pn = {whole} THEN 0
+                  WHEN starts_with(st.pn, {whole}) THEN 1
+                  WHEN {} THEN 2
+                  WHEN {} THEN 3
+                  ELSE 4 END",
+            all_words(in_name),
+            all_words(&format!("{in_item} OR {stem}")),
+        ),
+        matched_properties: if in_properties {
+            format!(
+                "(SELECT jsonb_object_agg(p.prop_key, p.value) FROM properties p
+                   WHERE EXISTS (SELECT 1 FROM {w}
+                       WHERE {property} AND NOT ({in_item} OR {stem})))"
+            )
+        } else {
+            "NULL::jsonb".to_string()
+        },
+    }
+}
+
 /// List an org's items with server-side filters and pagination.
 /// `project_id: None` means org-wide (replaces the per-project fan-out).
 ///
 /// Filters: `classification`, `state` (lifecycle_state), `kind` (filename
-/// glob), `owner`, `folder`, `q` (full-text + part number + description),
+/// glob), `owner`, `folder`, `q` (see [`text_search_sql`]),
 /// `sheet_metal` (only items with a sheet-metal spec / all other items),
 /// and the search-only `filters` (property value, created/modified date
 /// ranges, modified by, where-used).
-/// `sort` may be one of part_number/created_at/modified_at/classification;
-/// `dir` is asc|desc.
+/// `sort` may be one of relevance/part_number/created_at/modified_at/classification;
+/// `dir` is asc|desc. With `q`, no `sort` means relevance: the best match first, whatever `dir`
+/// says. Without `q`, relevance is the part number order.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_items_paginated(
     pool: &PgPool,
@@ -4317,6 +4413,8 @@ pub async fn list_items_paginated(
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
     let offset = page.saturating_sub(1).saturating_mul(limit);
+    let q = q.map(str::trim).filter(|q| !q.is_empty());
+    let words = q.map(search_words).unwrap_or_default();
 
     let sort_col = match sort.unwrap_or("part_number") {
         "created_at" => "i.created_at",
@@ -4373,13 +4471,20 @@ pub async fn list_items_paginated(
             preds.join(" OR ")
         ));
     }
+    let mut text_search = None;
     if q.is_some() {
-        where_clauses.push(format!(
-            "AND (i.search_tsv @@ plainto_tsquery('english', ${param}) \
-             OR i.part_number ILIKE '%' || ${param} || '%' \
-             OR i.description ILIKE '%' || ${param} || '%')"
-        ));
-        param += 1;
+        if words.is_empty() {
+            // Separators only: nothing is left to compare bare, so look for the text as it is.
+            where_clauses.push(format!(
+                "AND (strpos(i.part_number, ${param}) > 0 OR strpos(i.description, ${param}) > 0)"
+            ));
+            param += 1;
+        } else {
+            let sql = text_search_sql(param as u32, param as u32 + 1, filters.text_in_properties);
+            where_clauses.push(format!("AND {}", sql.matches));
+            text_search = Some(sql);
+            param += 2;
+        }
     }
     if let Some(sm) = sheet_metal {
         where_clauses.push(if sm {
@@ -4451,11 +4556,22 @@ pub async fn list_items_paginated(
 
     let where_sql = where_clauses.join(" ");
 
-    // FROM fragment reused for the count query (split at the first "\nFROM").
-    let from_part = ITEM_SUMMARY_COLUMNS
+    // The FROM fragment is reused for the count query; a text search adds its join and column.
+    let (columns, joins) = ITEM_SUMMARY_COLUMNS
         .split_once("FROM items i")
-        .map(|(_, rest)| format!("FROM items i{rest}"))
-        .unwrap_or_else(|| ITEM_SUMMARY_COLUMNS.to_string());
+        .ok_or_else(|| PdmError::Internal("the summary columns name no items table".into()))?;
+    let (search_join, search_column) = match &text_search {
+        Some(t) => (t.join.as_str(), format!(", {} AS matched_properties", t.matched_properties)),
+        None => ("", String::new()),
+    };
+    let from_part = format!("FROM items i{joins} {search_join}");
+    let order_by = match (&text_search, sort) {
+        (Some(t), None | Some("relevance")) => {
+            format!("{}, hv.committed_at DESC NULLS LAST, i.part_number", t.rank)
+        }
+        (None, Some("relevance")) => "i.part_number".to_string(),
+        _ => format!("{sort_col} {sort_dir}"),
+    };
 
     let count_sql = format!("SELECT count(*)::bigint {from_part} WHERE {where_sql}");
     let mut total_q = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -4482,6 +4598,9 @@ pub async fn list_items_paginated(
     }
     if let Some(query_text) = q {
         total_q = total_q.bind(query_text);
+        if !words.is_empty() {
+            total_q = total_q.bind(&words);
+        }
     }
     for p in &search_filter_params(filters) {
         total_q = match p {
@@ -4494,7 +4613,7 @@ pub async fn list_items_paginated(
     let total: i64 = total_q.fetch_one(pool).await.map_err(PdmError::Db)?;
 
     let data_sql = format!(
-        "{ITEM_SUMMARY_COLUMNS} WHERE {where_sql} ORDER BY {sort_col} {sort_dir} \
+        "{columns}{search_column} {from_part} WHERE {where_sql} ORDER BY {order_by} \
          LIMIT ${param} OFFSET ${next}",
         next = param + 1
     );
@@ -4522,6 +4641,9 @@ pub async fn list_items_paginated(
     }
     if let Some(query_text) = q {
         query = query.bind(query_text);
+        if !words.is_empty() {
+            query = query.bind(&words);
+        }
     }
     for p in &search_filter_params(filters) {
         query = match p {

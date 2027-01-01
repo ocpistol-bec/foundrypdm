@@ -721,6 +721,11 @@ pub struct ItemSummary {
     pub sheet_metal_thickness_mm: Option<f64>,
     /// True when the item's sheet-metal spec has a generated flat-pattern DXF.
     pub sheet_metal_flat_pattern: Option<bool>,
+    /// In the answer of a text search: the properties (key to value) that a word of the text
+    /// matched when no other field of the item did.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_properties: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

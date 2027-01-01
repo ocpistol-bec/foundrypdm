@@ -472,6 +472,9 @@ button.tab:focus-visible { outline-offset:-2px; }
 .namecell a.nm { color:var(--fg); }
 .namecell a.nm:hover { text-decoration:underline; }
 td.pn { color:var(--fg); white-space:nowrap; }
+/* Search matches: bold as well as filled, so the fill is not the only cue. */
+mark { background:var(--active); color:var(--fg); font-weight:700; border-radius:2px; box-shadow:inset 0 0 0 1px var(--field-line); }
+.matchnote { display:block; max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--fs-sm); }
 .fileicon { width:30px; text-align:center; font-size:var(--fs-lg); color:var(--dim); flex:0 0 auto; }
 
 /* ── Cards (dashboard / projects) ── */

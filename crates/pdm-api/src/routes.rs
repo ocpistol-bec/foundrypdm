@@ -257,6 +257,15 @@ pub struct ListParams {
     pub dir: Option<String>,
 }
 
+/// The list filters of a staff route: the search text also matches property values, which every
+/// staff account may read. The outside routes must not use this.
+fn staff_text_search() -> pdm_db::SearchFilters {
+    pdm_db::SearchFilters {
+        text_in_properties: true,
+        ..Default::default()
+    }
+}
+
 #[derive(Deserialize)]
 pub struct FlatPatternExportQuery {
     pub items: String,
@@ -264,8 +273,8 @@ pub struct FlatPatternExportQuery {
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
-    /// Full text over part number, description and the full-text index. Empty (or omitted)
-    /// runs the filters alone.
+    /// Text whose words must each match the part number, file name, description or a property
+    /// value. Empty (or omitted) runs the filters alone.
     #[serde(default)]
     pub q: String,
     pub project: Option<Uuid>,
@@ -3922,7 +3931,7 @@ pub async fn list_items(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
-        &pdm_db::SearchFilters::default(),
+        &staff_text_search(),
         page,
         limit,
     )
@@ -3960,7 +3969,7 @@ pub async fn list_items_org(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
-        &pdm_db::SearchFilters::default(),
+        &staff_text_search(),
         page,
         limit,
     )
@@ -6407,7 +6416,7 @@ pub async fn run_retention_prune(
 
 // ── Search ──────────────────────────────────────────────────────────────
 
-/// GET /search?q=... — full text + server-side filters (classification, state, kind, owner,
+/// GET /search?q=... — text search + server-side filters (classification, state, kind, owner,
 /// folder, sheet metal, property value, created/modified date ranges, modified by, where-used)
 /// + pagination.
 pub async fn search(
@@ -6444,6 +6453,7 @@ pub async fn search(
         modified_by: q.modified_by,
         used_in: q.used_in,
         uses: q.uses,
+        ..staff_text_search()
     };
     let p = pdm_db::search_items_paginated(
         &state.pool,

@@ -5,6 +5,16 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Search finds file names and property values, and shows the best match first.** The search page,
+  the Items filter, `GET /search`, `GET /items` and `GET /projects/{id}/items` now look for each
+  word of the text in the part number, file name, description and property values, so
+  `bracket 6061` finds a bracket with the material 6061. Spaces, `-` and `_` do not count: `pi4case`
+  finds `PI4-Case`. With a search text, the default order is the best match first (`sort=relevance`):
+  the exact part number, then its start, then the file name, the description and the properties.
+  This also changes the order of an API call that gives `q` and no `sort`. The lists mark the
+  matches, and name the file or property when the row does not show it. An outside account does not
+  search properties. Before, only the part number and the description were searched, although the
+  search page also named the other two, and `%` and `_` in the text worked as wildcards.
 - **Router parts from Onshape, end to end.** Existing Onshape items can be made (or unmade) router
   parts from the Sheet metal tab, which queues the head version's conversion or flat pattern and
   shows generating, failed (with the reason), or ready. Folder sync can treat synced parts (not
