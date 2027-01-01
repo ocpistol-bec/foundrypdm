@@ -9212,6 +9212,10 @@ function unsavedEdits(){
   return !!document.querySelector("#view [data-section].dirty") ||
     (ROUTE.name === "tool" && !!(TOOL.draft && TOOL.draft.dirty));
 }
+// Kept directly after unsavedEdits: the UI test harnesses extract a function up
+// to the next function definition, so this must stay in unsavedEdits' slice
+// for guardUnsavedEdits to see it.
+let UNSAVED_GUARD = false;
 function clearUnsavedEdits(){
   document.querySelectorAll("#view [data-section].dirty").forEach(sec => setSectionState(sec, ""));
   if (TOOL.draft) TOOL.draft.dirty = false;
@@ -9233,7 +9237,6 @@ async function confirmDiscardEdits(){
   })().finally(() => { DISCARD_PROMPT = null; });
   return DISCARD_PROMPT;
 }
-let UNSAVED_GUARD = false;
 function guardUnsavedEdits(){
   if (UNSAVED_GUARD) return;
   UNSAVED_GUARD = true;

@@ -219,7 +219,7 @@ test("Item page Back returns to the list it was opened from", () => {
   const seen = [];
   const route = { name:"detail", id:"i1", origin:"items", _back:"#/items?q=plate&page=2" };
   const ctx = loadFunctions(["leaveDetail"], {
-    ROUTE: route,
+    ROUTE: route, unsavedEdits: () => false,
     routeFromHash: h => ({ name:"items", origin:"items", _q:"plate", _page:2, from:h }),
     syncNav(){ seen.push("sync"); }, render(full){ seen.push("render:" + full); },
     pushHash(){ seen.push("push"); }, go(){ seen.push("go"); },

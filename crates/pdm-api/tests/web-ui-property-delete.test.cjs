@@ -81,7 +81,8 @@ test("deleteProperty resolves false and calls nothing when the user cancels", as
 });
 
 test("the Overview tab wires the rows and the activity labels cover both events", () => {
-  assert.match(app, /propertyRows\(list, isRole\("editor"\)\)/);
+  assert.match(app, /const canEdit = isRole\("editor"\);/);
+  assert.match(app, /propertyRows\(list, canEdit\)/);
   assert.match(app, /data-prop-del/);
   assert.match(app, /"item\.property_set":"changed a property of \{t\}"/);
   assert.match(app, /"item\.property_deleted":"deleted a property of \{t\}"/);
