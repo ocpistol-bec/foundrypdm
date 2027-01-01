@@ -29,7 +29,7 @@ function constArray(name){
 }
 
 test("the /search query keeps only the filters that are set", () => {
-  const { searchRequestParams } = loadFunctions(["searchRequestParams"], {});
+  const { searchRequestParams } = loadFunctions(["textSort", "searchRequestParams"], {});
   const base = { _spage:1, _ssort:"modified_at", _sdir:"desc" };
   const p = new URLSearchParams(searchRequestParams(base));
   assert.equal(p.get("limit"), "100");
@@ -61,7 +61,7 @@ test("the /search query keeps only the filters that are set", () => {
 });
 
 test("a property key without a value is has-property", () => {
-  const { searchRequestParams } = loadFunctions(["searchRequestParams"], {});
+  const { searchRequestParams } = loadFunctions(["textSort", "searchRequestParams"], {});
   const p = new URLSearchParams(searchRequestParams({ _sprop:"material", _spage:1, _ssort:"modified_at", _sdir:"desc" }));
   assert.equal(p.get("property_key"), "material");
   assert.equal(p.get("property_value"), null, "no value = has property");
@@ -93,7 +93,7 @@ test("the search filters survive a round trip through the address", () => {
     ITEMS_SORTS: constArray("ITEMS_SORTS"),
     EXPLORER_SORTS: constArray("EXPLORER_SORTS"),
   });
-  for (const name of ["routeToHash", "routeFromHash", "hashQuery", "sameRoute", "detailTabs"])
+  for (const name of ["textSort", "routeToHash", "routeFromHash", "hashQuery", "sameRoute", "detailTabs"])
     runInContext(name, ctx);
   const h = ctx.routeToHash(r);
   assert.equal(h, "#/search?q=bracket&prop=material&propv=6061&cfrom=2026-01-01&mto=2026-06-30" +
@@ -111,4 +111,50 @@ test("the search filters survive a round trip through the address", () => {
   assert.equal(f._sdir, "desc");
   assert.equal(f._spage, 1);
   assert.equal(f._sprop, "material");
+  // Search text turns the default into the best match; the newest first then shows in the address.
+  assert.equal(ctx.routeFromHash("#/search?q=pin")._ssort, "relevance");
+  assert.equal(ctx.routeFromHash("#/search?sort=relevance")._ssort, "modified_at", "no text to rank by");
+  assert.equal(ctx.routeToHash({ name:"search", q:"pin", _ssort:"relevance", _sdir:"desc" }), "#/search?q=pin");
+  assert.equal(ctx.routeToHash({ name:"search", q:"pin", _ssort:"modified_at", _sdir:"desc" }),
+    "#/search?q=pin&sort=modified_at");
+});
+
+test("with search text the default sort is the best match; a chosen sort stays", () => {
+  const { searchRequestParams, textSort, sortAfterText, dirOptions, defaultDir } =
+    loadFunctions(["searchRequestParams", "textSort", "sortAfterText", "dirOptions", "defaultDir"], {});
+  assert.equal(textSort(""), "modified_at");
+  assert.equal(textSort("pin"), "relevance");
+  assert.equal(new URLSearchParams(searchRequestParams({ q:"pin" })).get("sort"), "relevance");
+  assert.equal(new URLSearchParams(searchRequestParams({ q:"" })).get("sort"), "modified_at");
+  assert.equal(sortAfterText("modified_at", "", "pin"), "relevance");
+  assert.equal(sortAfterText("relevance", "pin", ""), "modified_at");
+  assert.equal(sortAfterText("relevance", "pin", "pins"), "relevance");
+  assert.equal(sortAfterText("modified_at", "pin", "pins"), "modified_at", "chosen");
+  assert.equal(sortAfterText("part_number", "", "pin"), "part_number", "chosen");
+  assert.equal(defaultDir("relevance"), "desc");
+  assert.match(dirOptions("relevance"), /^<option value='desc'>Best first<\/option>$/);
+});
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const MATCH = ["searchWords", "matchPattern", "markMatches", "matchNote"];
+
+test("matches are marked across separators, and the text stays escaped", () => {
+  const { markMatches } = loadFunctions(MATCH, { esc });
+  assert.equal(markMatches("PI4-Case lid", "pi4case"), "<mark>PI4-Case</mark> lid");
+  assert.equal(markMatches("pi4 case", "pi4_case"), "<mark>pi4 case</mark>");
+  assert.equal(markMatches("a<b> pin", "pin b"), "a&#60;<mark>b</mark>&#62; <mark>pin</mark>");
+  assert.equal(markMatches("M1.5 (x)", "1.5 (x)"), "M<mark>1.5</mark> <mark>(x)</mark>");
+  assert.equal(markMatches("15", "1.5"), "15", "a point is not a wildcard");
+  assert.equal(markMatches("a-b", "-"), "a-b", "separators only mark nothing");
+  assert.equal(markMatches(6061, "6061"), "<mark>6061</mark>");
+  assert.equal(markMatches(null, "x"), "");
+});
+
+test("the note names a match that the row does not show", () => {
+  const { matchNote } = loadFunctions(MATCH, { esc });
+  const it = { filename:"pi4-case.step", matched_properties:{ material:6061 } };
+  const note = matchNote(it, "pi4case 6061 lid", ["Lid", "BE-1"]);
+  assert.match(note, /File: <mark>pi4-case<\/mark>\.step · material: <mark>6061<\/mark>/);
+  assert.equal(matchNote({ filename:"lid.step" }, "lid", ["Lid", "BE-1"]), "", "already in the row");
+  assert.equal(matchNote({}, "lid", ["x"]), "");
 });

@@ -970,13 +970,23 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   follow an assembly's children (pre-ticked for an assembly item).
 
 ### Search / audit
-- `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over
-  the part number, the description and the item's full-text index; it may be empty or omitted, in
-  which case the filters alone narrow the list. Filters combine with each other and with `q`:
+- `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. Every word of
+  `q` must match, and each word can match in another field: the part number, the file name, the
+  description (also by its English word stem) or a property value that is text or a number. A match
+  can be a part of a word. Case, spaces, `-` and `_` do not count: `pi4case` finds `PI4-Case`. The
+  properties `export.*` are not searched. `q` may be empty or omitted, in which case the filters
+  alone narrow the list. Filters combine with each other and with `q`:
   `project`, `include_archived`, `classification`, `state`, `kind` (`cad`, `img`, `pdf`, `dxf`,
-  `txt`), `owner`, `folder`, `sheet_metal`, `sort` (`part_number`, `created_at`, `modified_at`,
-  `classification`) and `dir` (`asc` or `desc`), plus `page` (default 1) and `limit` (default 50,
+  `txt`), `owner`, `folder`, `sheet_metal`, `sort` (`relevance`, `part_number`, `created_at`,
+  `modified_at`, `classification`) and `dir` (`asc` or `desc`), plus `page` (default 1) and `limit` (default 50,
   at most 200).
+  - With `q`, the default `sort` is `relevance`, which ignores `dir`. The order is: the exact part
+    number, a part number that starts with `q`, matches in the part number or file name, matches in
+    the description, and matches that need a property. Equal matches are ordered by the newest
+    change. `GET /items` and `GET /projects/{id}/items` search and sort in the same way.
+  - `matched_properties` on a result is an object with the properties (key and value) that a word
+    matched when the item's other fields did not. A result without such a match has no such field.
+  - An outside account searches the part number, file name and description only.
   - `property_key` — only items with a property of that key ("has property"). With
     `property_value`, the property's value must match it: the value is read as a JSON literal when
     it parses (`6061` is the number 6061, `true` the boolean), otherwise as text, and a stored

@@ -1601,6 +1601,12 @@ function replaceHash(){
 // List state lives in the address so Back, reload and shared links keep it.
 // Defaults are left out to keep plain links short.
 const ITEMS_SORTS = ["modified_at","part_number","created_at","classification"];
+// A list with search text shows the best match first, and any other list the newest change.
+function textSort(q){ return q ? "relevance" : "modified_at"; }
+// The sort after the search text changed: the default follows the text, a chosen sort stays.
+function sortAfterText(sort, before, after){
+  return sort === textSort(before) ? textSort(after) : sort;
+}
 const EXPLORER_SORTS = ["modified_at","_name","part_number","owner_name"];
 function hashQuery(pairs){
   const q = pairs.filter(p => p[1] != null && p[1] !== "")
@@ -1622,12 +1628,12 @@ function routeToHash(r){
   let q = [];
   if (n === "items")
     q = [["kind", nd(r._kind, "all")], ["cls", nd(r._cls, "all")], ["sm", nd(r._sm, "all")], ["q", r._q],
-      ["sort", nd(r._sort, "modified_at")], ["dir", nd(r._dir, "desc")], ["page", r._page > 1 ? String(r._page) : null]];
+      ["sort", nd(r._sort, textSort(r._q))], ["dir", nd(r._dir, "desc")], ["page", r._page > 1 ? String(r._page) : null]];
   if (n === "search")
     q = [["q", r.q], ["prop", r._sprop], ["propv", r._spropv],
       ["cfrom", r._scfrom], ["cto", r._scto], ["mfrom", r._smfrom], ["mto", r._smto],
       ["mby", r._smb], ["uin", r._susedin], ["uses", r._suses],
-      ["sort", nd(r._ssort, "modified_at")], ["dir", nd(r._sdir, "desc")],
+      ["sort", nd(r._ssort, textSort(r.q))], ["dir", nd(r._sdir, "desc")],
       ["page", r._spage > 1 ? String(r._spage) : null]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
   if (n === "mfg") q = [["focus", r.focus || null]];
@@ -1649,6 +1655,7 @@ function routeFromHash(hash){
   const seg = path.split("/").filter(Boolean);
   const pick = (v, allowed, d) => allowed.includes(v) ? v : d;
   const dir = v => pick(v, ["asc","desc"], "desc");
+  const sorted = () => pick(q.sort, q.q ? ["relevance", ...ITEMS_SORTS] : ITEMS_SORTS, textSort(q.q));
   if (seg.length === 1){
     const n = seg[0];
     if (!NAV_NAMES.includes(n)) return null;
@@ -1659,12 +1666,12 @@ function routeFromHash(hash){
       r._scfrom = q.cfrom || ""; r._scto = q.cto || "";
       r._smfrom = q.mfrom || ""; r._smto = q.mto || "";
       r._smb = q.mby || ""; r._susedin = q.uin || ""; r._suses = q.uses || "";
-      r._ssort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._sdir = dir(q.dir);
+      r._ssort = sorted(); r._sdir = dir(q.dir);
       r._spage = Math.max(1, parseInt(q.page, 10) || 1);
     }
     if (n === "items"){
       r._kind = q.kind || "all"; r._cls = q.cls || "all"; r._sm = pick(q.sm, ["all","on","off"], "all");
-      r._q = q.q || ""; r._sort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._dir = dir(q.dir);
+      r._q = q.q || ""; r._sort = sorted(); r._dir = dir(q.dir);
       r._page = Math.max(1, parseInt(q.page, 10) || 1);
     }
     if (n === "approvals") r._atab = q.tab || "mine";
@@ -2935,13 +2942,46 @@ function itemType(it){
   return "—";
 }
 
+// ── search matches ──
+// The words of a search text, as the server splits it: a word of separators only says nothing.
+function searchWords(q){ return String(q || "").split(/\s+/).filter(w => /[^-_]/.test(w)); }
+// A pattern that finds the words in a text, or null. Spaces, - and _ do not count, as on the server.
+function matchPattern(words){
+  const one = w => [...w].filter(c => c !== "-" && c !== "_")
+    .map(c => c.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")).join("[ _-]*");
+  return words.length ? [...words].sort((a, b) => b.length - a.length).map(one).join("|") : null;
+}
+// The text as HTML, with the parts that match the search marked.
+function markMatches(text, q){
+  const pat = matchPattern(searchWords(q)), t = String(text ?? "");
+  if (!pat) return esc(t);
+  let out = "", at = 0;
+  for (const m of t.matchAll(new RegExp(pat, "gi"))){
+    out += esc(t.slice(at, m.index)) + "<mark>" + esc(m[0]) + "</mark>";
+    at = m.index + m[0].length;
+  }
+  return out + esc(t.slice(at));
+}
+// Why an item matches when the row does not show it: the file name, or the properties the server
+// names. `seen` holds the texts that the row shows.
+function matchNote(it, q, seen){
+  const hit = (w, t) => new RegExp(matchPattern([w]), "i").test(String(t ?? ""));
+  const hidden = searchWords(q).filter(w => !seen.some(t => hit(w, t)));
+  const notes = hidden.some(w => hit(w, it.filename)) ? [["File", it.filename]] : [];
+  notes.push(...Object.entries(it.matched_properties || {}));
+  return notes.length ? "<span class='matchnote dim' title='" + esc(notes.map(n => n.join(": ")).join("\n")) + "'>" +
+    notes.map(([k, v]) => esc(k) + ": " + markMatches(v, q)).join(" · ") + "</span>" : "";
+}
+
 // ── shared item table ───────────────────────────────────────────────────
 // Rows drawn by itemsTable, by id, so a row's menu can find its item in any list.
 const ITEM_ROWS = new Map();
 // sort = { key, dir } marks the sorted column (aria-sort) when given.
 // hide, when given, is a Set of column keys left out (see ITEM_COLUMNS).
-function itemsTable(list, showProject, selSet, sort, hide){
+// q, when given, is the search text that the rows match: the matches are marked.
+function itemsTable(list, showProject, selSet, sort, hide, q){
   const on = key => !(hide && hide.has(key));
+  const mark = t => q ? markMatches(t, q) : esc(t);
   if (!on("project")) showProject = false;
   if (!list.length) return "<div class='empty'>No items match. Upload a file or create an item.</div>";
   for (const it of list) ITEM_ROWS.set(it.id, it);
@@ -2968,8 +3008,9 @@ function itemsTable(list, showProject, selSet, sort, hide){
       "<td><span class='namecell'><span class='thumb-sm' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
         "<span class='fileicon' title='" + esc(k.label) + "'>" + k.icon + "</span>" +
         "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" +
-        esc(nm) + "</a>" + archBadge(it.archived_at) + "</span></td>" +
-       (on("pn") ? "<td class='mono pn'>" + esc(it.part_number) + "</td>" : "") +
+        mark(nm) + "</a>" + archBadge(it.archived_at) + "</span>" +
+        (q ? matchNote(it, q, on("pn") ? [nm, it.part_number] : [nm]) : "") + "</td>" +
+       (on("pn") ? "<td class='mono pn'>" + mark(it.part_number) + "</td>" : "") +
        (on("type") ? "<td class='muted'>" + [kindBadge(it.mime_type, it.filename), type === "—" ? "" : type, smBadge(it)]
          .filter(Boolean).join(" ") + "</td>" : "") +
        (showProject ? "<td class='muted'>" + esc(it._project || PMAP[it.project_id]?.name || "—") + "</td>" : "") +
@@ -3069,7 +3110,8 @@ async function itemsFolderPaths(list){
   return out;
 }
 // List and Tiles views: one card per item, the same click, menu and selection as a table row.
-function itemsTiles(list, selSet, mode){
+function itemsTiles(list, selSet, mode, q){
+  const mark = t => q ? markMatches(t, q) : esc(t);
   for (const it of list) ITEM_ROWS.set(it.id, it);
   return "<div class='itiles " + (mode === "list" ? "ilist" : "igrid") + "' role='list'>" + list.map(it => {
     const k = kindInfo(it.mime_type, it.filename);
@@ -3077,19 +3119,20 @@ function itemsTiles(list, selSet, mode){
     const sel = selSet ? "<input type='checkbox' class='itsel' data-sel='" + it.id + "' aria-label='Select " + esc(nm) + "'" +
       (selSet.has(it.id) ? " checked" : "") + " onclick='event.stopPropagation()'>" : "";
     const kebab = "<button class='kebab-btn' data-kb='item' data-kid='" + it.id + "' title='Item actions'>⋮</button>";
-    const name = "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" + esc(nm) + "</a>";
+    const name = "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" + mark(nm) + "</a>";
+    const note = q ? matchNote(it, q, [nm, it.part_number]) : "";
     if (mode === "list")
       return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
         "' role='listitem' data-id='" + it.id + "'>" + sel +
         "<span class='thumb-sm' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
-        "<span class='itx'>" + name + "<span class='mono dim pn'>" + esc(it.part_number) + "</span></span>" +
+        "<span class='itx'>" + name + "<span class='mono dim pn'>" + mark(it.part_number) + "</span>" + note + "</span>" +
         archBadge(it.archived_at) + kebab + "</div>";
     return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
       "' role='listitem' data-id='" + it.id + "'>" +
       "<div class='itop'>" + sel + "<div class='grow'></div>" + kebab + "</div>" +
       "<span class='thumb-sm ibig' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
       "<div class='itx'>" + name +
-        "<div class='mono dim pn'>" + esc(it.part_number) + "</div>" +
+        "<div class='mono dim pn'>" + mark(it.part_number) + "</div>" + note +
         "<div class='imeta'>" + kindBadge(it.mime_type, it.filename) + smBadge(it) + stateBadge(it.lifecycle_state) +
           "<span class='dim'>" + itemVersionText(it) + "</span>" + archBadge(it.archived_at) + "</div>" +
         (it.locked_by ? "<div class='imeta'>" + lockText(it) + "</div>" : "") +
@@ -6164,7 +6207,7 @@ async function viewItems(v){
   if (!ROUTE._cls) ROUTE._cls = "all";
   if (ROUTE._sm === undefined) ROUTE._sm = "all";
   if (ROUTE._q === undefined) ROUTE._q = "";
-  if (!ROUTE._sort) ROUTE._sort = "modified_at";
+  if (!ROUTE._sort) ROUTE._sort = textSort(ROUTE._q);
   if (!ROUTE._dir) ROUTE._dir = "desc";
   if (!ROUTE._page) ROUTE._page = 1;
   if (!(ROUTE._sel instanceof Set)) ROUTE._sel = new Set();
@@ -6202,8 +6245,9 @@ async function viewItems(v){
       chip("_sm","sm","on","Sheet metal") +
       chip("_sm","sm","off","Not sheet metal") + "</div>" +
     "<div class='row' style='margin-bottom:8px'>" +
-      "<input id='iq' aria-label='Filter items' placeholder='Filter: name, part number, description…' value='" + esc(ROUTE._q) + "' style='width:280px'>" +
+      "<input id='iq' aria-label='Filter items' placeholder='Filter: part number, name, file, property…' value='" + esc(ROUTE._q) + "' style='width:280px'>" +
       "<select id='isort' aria-label='Sort by'>" +
+        (ROUTE._q ? "<option value='relevance'>Best match</option>" : "") +
         "<option value='modified_at'>Last modified</option>" +
         "<option value='part_number'>Part number</option>" +
         "<option value='created_at'>Created</option>" +
@@ -6240,8 +6284,8 @@ async function viewItems(v){
       " of " + pages + ").</div>" : "";
     const sort = ROUTE._lsort ? { key:ROUTE._lsort, dir:ROUTE._ldir } : { key:ROUTE._sort, dir:ROUTE._dir };
     const hide = new Set(P.hide);
-    const body = part => P.view === "details" ? itemsTable(part, true, ROUTE._sel, sort, hide)
-      : itemsTiles(part, ROUTE._sel, P.view);
+    const body = part => P.view === "details" ? itemsTable(part, true, ROUTE._sel, sort, hide, ROUTE._q)
+      : itemsTiles(part, ROUTE._sel, P.view, ROUTE._q);
     const groups = groupItems(list, P.group, folderPath);
     const grouped = P.group === "none" ? body(list) : (pages > 1 ?
       "<div class='dim' style='margin:4px 0'>Grouped within this page only (page " + ROUTE._page + " of " + pages + ").</div>" : "") +
@@ -6320,6 +6364,8 @@ async function viewItems(v){
     if (!el || ROUTE.name !== "items") return;
     const q = el.value.trim();
     if (q === ROUTE._q){ if (commit) pushHash(); return; }
+    const sort = sortAfterText(ROUTE._sort, ROUTE._q, q);
+    if (sort !== ROUTE._sort){ ROUTE._sort = sort; ROUTE._dir = defaultDir(sort); }
     ROUTE._q = q; ROUTE._page = 1; apply(commit);
   };
   let qTimer = null;
@@ -6344,8 +6390,9 @@ async function viewItems(v){
   if (inx) inx.onclick = () => { ROUTE._page = Math.min(pages, ROUTE._page + 1); apply(true); };
 }
 // Sort direction words that fit the key: dates newest/oldest, text A to Z.
-function defaultDir(key){ return key === "modified_at" || key === "created_at" ? "desc" : "asc"; }
+function defaultDir(key){ return ["relevance","modified_at","created_at"].includes(key) ? "desc" : "asc"; }
 function dirOptions(key){
+  if (key === "relevance") return "<option value='desc'>Best first</option>";
   const dated = key === "modified_at" || key === "created_at";
   return dated
     ? "<option value='desc'>Newest first</option><option value='asc'>Oldest first</option>"
@@ -7517,7 +7564,7 @@ function searchRequestParams(r){
   const p = new URLSearchParams();
   p.set("limit", "100");
   p.set("page", String(r._spage || 1));
-  p.set("sort", r._ssort || "modified_at");
+  p.set("sort", r._ssort || textSort(r.q));
   p.set("dir", r._sdir || "desc");
   if (r.q) p.set("q", r.q);
   if (r._sprop){ p.set("property_key", r._sprop); if (r._spropv) p.set("property_value", r._spropv); }
@@ -7597,7 +7644,7 @@ async function viewSearch(v, entering){
   if (ROUTE.q === undefined) ROUTE.q = $("globsearch").value || "";
   for (const k of ["_sprop","_spropv","_scfrom","_scto","_smfrom","_smto","_smb","_susedin","_suses"])
     if (ROUTE[k] === undefined) ROUTE[k] = "";
-  if (!ROUTE._ssort) ROUTE._ssort = "modified_at";
+  if (!ROUTE._ssort) ROUTE._ssort = textSort(ROUTE.q);
   if (!ROUTE._sdir) ROUTE._sdir = "desc";
   if (!ROUTE._spage) ROUTE._spage = 1;
   const userOpt = u => "<option value='" + u.id + "'>" + esc(u.display_name || u.email) + "</option>";
@@ -7606,7 +7653,7 @@ async function viewSearch(v, entering){
     "<span class='dim muted' id='smeta'>Filters run on the server, across all projects</span></div>" +
     "<div class='row' style='margin-bottom:8px'>" +
       "<input id='sq' style='flex:1;max-width:520px' " +
-      "placeholder='part number, description or filename…' value='" + esc(ROUTE.q) + "'>" +
+      "placeholder='Part number, description, file name or property value…' aria-label='Search text' value='" + esc(ROUTE.q) + "'>" +
       "<button id='sbtn' class='primary'>Search</button></div>" +
     "<details class='sfilters'" + (searchActive(ROUTE) ? " open" : "") + ">" +
       "<summary>Filters</summary>" +
@@ -7626,6 +7673,7 @@ async function viewSearch(v, entering){
     "</details>" +
     "<div class='row' style='margin-bottom:8px'>" +
       "<select id='ssort' aria-label='Sort by'>" +
+        (ROUTE.q ? "<option value='relevance'>Best match</option>" : "") +
         "<option value='modified_at'>Last modified</option>" +
         "<option value='part_number'>Part number</option>" +
         "<option value='created_at'>Created</option>" +
@@ -7647,8 +7695,8 @@ async function viewSearch(v, entering){
         { _project: PMAP[it.project_id] ? PMAP[it.project_id].name : "?", _project_id: it.project_id }));
       const total = d.total != null ? d.total : items.length;
       const pages = Math.max(1, Math.ceil(total / (d.limit || 100)));
-      $("sres").innerHTML = items.length ? itemsTable(items, true) :
-        emptyState("ic-search", "No results", "Nothing matches this search across part numbers, descriptions, filenames and properties.");
+      $("sres").innerHTML = items.length ? itemsTable(items, true, null, null, null, ROUTE.q) :
+        emptyState("ic-search", "No results", "No item matches every word and filter. Each word is looked for in the part number, description, file name and property values. Use fewer words, or clear a filter.");
       $("smeta").textContent = total + " item(s) match";
       const box = $("spagebox");
       if (box) box.innerHTML = pages > 1 ?
@@ -7669,6 +7717,11 @@ async function viewSearch(v, entering){
     ROUTE._spage = 1; pushHash(); render(false);
   };
   $("sdir").onchange = e => { ROUTE._sdir = e.target.value; ROUTE._spage = 1; pushHash(); render(false); };
+  const setText = t => {
+    const sort = sortAfterText(ROUTE._ssort, ROUTE.q, t);
+    if (sort !== ROUTE._ssort){ ROUTE._ssort = sort; ROUTE._sdir = defaultDir(sort); }
+    ROUTE.q = t;
+  };
   const rerun = () => { ROUTE._spage = 1; pushHash(); render(false); };
   // Text filters apply as you type (without a history step per key); the rest run on change.
   const debounced = (el, routeKey) => {
@@ -7678,7 +7731,8 @@ async function viewSearch(v, entering){
       t = setTimeout(() => {
         const v = el.value.trim();
         if (v === (ROUTE[routeKey] || "")) return;
-        ROUTE[routeKey] = v; ROUTE._spage = 1; replaceHash(); render(false);
+        if (routeKey === "q") setText(v); else ROUTE[routeKey] = v;
+        ROUTE._spage = 1; replaceHash(); render(false);
       }, 300);
     });
   };
@@ -7688,12 +7742,12 @@ async function viewSearch(v, entering){
   $("sq").addEventListener("keydown", e => {
     if (e.key !== "Enter") return;
     const t = $("sq").value.trim();
-    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    if (t !== (ROUTE.q || "")) setText(t);
     rerun();
   });
   $("sbtn").onclick = () => {
     const t = $("sq").value.trim();
-    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    if (t !== (ROUTE.q || "")) setText(t);
     rerun();
   };
   for (const [id, key] of [["scfrom","_scfrom"],["scto","_scto"],["smfrom","_smfrom"],["smto","_smto"]]){
