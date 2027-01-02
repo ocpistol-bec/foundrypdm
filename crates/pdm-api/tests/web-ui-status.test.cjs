@@ -10,7 +10,9 @@ const app = read("../static/app.js");
 const css = read("../static/style.css");
 const html = read("../static/index.html");
 const srcDir = path.join(__dirname, "../src");
-const routes = read("../src/routes.rs");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 // Every server source file in this crate, so audit actions in new modules are covered too.
 const sources = fs.readdirSync(srcDir).filter(f => f.endsWith(".rs"))
   .map(f => fs.readFileSync(path.join(srcDir, f), "utf8")).join("\n");

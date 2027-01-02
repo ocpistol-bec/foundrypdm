@@ -7,7 +7,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 const migrate = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/migrate.rs"), "utf8");
 
 function loadFunctions(names, globals){
@@ -79,7 +81,7 @@ test("the release dialog adds the warning above its note, and the release call i
 });
 
 test("the portal reads the new route and the migration is listed", () => {
-  assert.match(routes, /\.route\("\/versions\/\{version_id\}\/unresolved-references", get\(get_version_unresolved_references\)\)/);
+  assert.match(routes, /\.route\(\s*"\/versions\/\{version_id\}\/unresolved-references",\s*get\((?:[a-z_]+::)?get_version_unresolved_references\)[,.\s]*\)/);
   assert.match(routes, /"unresolved_references",/, "the capability is listed");
   assert.match(migrate, /\(56, MIGRATION_0056\)/);
 });

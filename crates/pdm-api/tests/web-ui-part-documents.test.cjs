@@ -8,7 +8,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 const db = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/lib.rs"), "utf8");
 const migrate = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/migrate.rs"), "utf8");
 const roles = fs.readFileSync(path.join(__dirname, "../src/roles.rs"), "utf8");
@@ -115,10 +117,10 @@ test("the release dialog says which documents it pins, and the Files tab is wire
 });
 
 test("the server has the four routes, the editor roles, the migration and the capability", () => {
-  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/documents",\s*get\(list_item_documents\)\.post\(create_item_document\),\s*\)/);
-  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/documents\/\{document_id\}",\s*delete\(delete_item_document\),\s*\)/);
-  assert.match(routes, /\.route\("\/items\/\{item_id\}\/document-links", post\(link_item_document\)\)/);
-  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/document-links\/\{document_id\}",\s*delete\(unlink_item_document\),\s*\)/);
+  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/documents",\s*get\((?:[a-z_]+::)?list_item_documents\)\.post\((?:[a-z_]+::)?create_item_document\),\s*\)/);
+  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/documents\/\{document_id\}",\s*delete\((?:[a-z_]+::)?delete_item_document\),\s*\)/);
+  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/document-links",\s*post\((?:[a-z_]+::)?link_item_document\)[,.\s]*\)/);
+  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/document-links\/\{document_id\}",\s*delete\((?:[a-z_]+::)?unlink_item_document\),\s*\)/);
   assert.match(routes, /"part_documents",/);
   for (const entry of [
     ["POST", "/items/{item_id}/documents"],

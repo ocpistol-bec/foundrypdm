@@ -8,7 +8,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 const glossary = fs.readFileSync(path.join(__dirname, "../../../docs/glossary.md"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 const db = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/lib.rs"), "utf8");
 
 function loadFunctions(names, globals){
@@ -99,7 +101,7 @@ test("the tab comes after Sheet metal, the page loads the list, the glossary has
   assert.match(app, /api\("GET", "\/items\/" \+ id \+ "\/where-used"\)\.catch\(e => \(\{ error: e\.message \}\)\)/);
   assert.match(app, /else if \(t === "whereused"\) tabWhereUsed\(box\);/);
   assert.match(glossary, /### Where used\r?\n\r?\nThe NC programs, nests and production jobs that use a version of an item\. .* The Where used tab of the item page lists them\./);
-  assert.match(routes, /\.route\("\/items\/\{item_id\}\/where-used", get\(item_where_used\)\)/);
+  assert.match(routes, /\.route\("\/items\/\{item_id\}\/where-used", get\((?:[a-z_]+::)?item_where_used\)\)/);
   const q = db.slice(db.indexOf("pub async fn where_used("), db.indexOf("pub async fn create_nc_program("));
   assert.equal((q.match(/AND fv\.file_id = f\.id/g) || []).length, 3, "every version join keeps to the item's own versions");
   assert.equal((q.match(/AND m\.org_id = [pj]\.org_id/g) || []).length, 2, "machine names come from the same organization");

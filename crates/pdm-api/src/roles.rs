@@ -374,7 +374,7 @@ pub async fn role_middleware(req: Request, next: Next) -> Result<Response, AppEr
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 pub(crate) fn registered_routes() -> Vec<(String, String)> {
-    let mut out = routes_in(include_str!("routes.rs"), "pub fn api_router()");
+    let mut out = routes_in(include_str!("routes/mod.rs"), "pub fn api_router()");
     out.extend(routes_in(include_str!("branding.rs"), "pub fn router()"));
     out.extend(routes_in(include_str!("scim.rs"), "pub fn scim_router()"));
     out

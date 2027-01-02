@@ -6,7 +6,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 const roles = fs.readFileSync(path.join(__dirname, "../src/roles.rs"), "utf8");
 const db = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/lib.rs"), "utf8");
 
@@ -218,10 +220,10 @@ test("the retention card is an admin's card: a viewer gets nothing", async () =>
 // ── the routes, the policy and the database functions ───────────────────
 
 test("the portal reads the history routes and the policy names them", () => {
-  assert.match(routes, /\.route\(\s*"\/projects\/\{project_id\}\/restore-as-of",\s*post\(restore_as_of\),\s*\)/);
-  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/versions\/compare",\s*get\(compare_versions\),\s*\)/);
-  assert.match(routes, /"\s*\/settings\/retention",\s*get\(get_retention_settings\)\.put\(put_retention_settings\),/);
-  assert.match(routes, /\.route\("\/settings\/retention\/prune", post\(run_retention_prune\)\)/);
+  assert.match(routes, /\.route\(\s*"\/projects\/\{project_id\}\/restore-as-of",\s*post\((?:[a-z_]+::)?restore_as_of\),\s*\)/);
+  assert.match(routes, /\.route\(\s*"\/items\/\{item_id\}\/versions\/compare",\s*get\((?:[a-z_]+::)?compare_versions\),\s*\)/);
+  assert.match(routes, /"\s*\/settings\/retention",\s*get\((?:[a-z_]+::)?get_retention_settings\)\.put\((?:[a-z_]+::)?put_retention_settings\),/);
+  assert.match(routes, /\.route\(\s*"\/settings\/retention\/prune",\s*post\((?:[a-z_]+::)?run_retention_prune\)[,.\s]*\)/);
   assert.match(roles, /\("POST", "\/projects\/\{project_id\}\/restore-as-of", Editor\)/);
   assert.match(roles, /\("PUT", "\/settings\/retention", Admin\)/);
   assert.match(roles, /\("POST", "\/settings\/retention\/prune", Admin\)/);

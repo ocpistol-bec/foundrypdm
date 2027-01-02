@@ -7,7 +7,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 
 function loadFunctions(names, globals){
   const context = vm.createContext(globals);

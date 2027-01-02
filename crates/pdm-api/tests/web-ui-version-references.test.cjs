@@ -7,7 +7,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const routes = fs.readFileSync(path.join(__dirname, "../src/routes.rs"), "utf8");
+const routesDir = path.join(__dirname, "../src/routes");
+const routes = fs.readdirSync(routesDir).filter(f => f.endsWith(".rs")).sort()
+  .map(f => fs.readFileSync(path.join(routesDir, f), "utf8")).join("\n");
 const migrate = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/migrate.rs"), "utf8");
 const db = fs.readFileSync(path.join(__dirname, "../../pdm-db/src/lib.rs"), "utf8");
 
@@ -81,8 +83,8 @@ test("with both kinds of row the tab has a heading for each, and a full assembli
 });
 
 test("the portal reads the references routes and the migration is listed", () => {
-  assert.match(routes, /\.route\("\/versions\/\{version_id\}\/references", get\(get_version_references\)\)/);
-  assert.match(routes, /\.route\("\/versions\/\{version_id\}\/used-by", get\(get_version_used_by\)\)/);
+  assert.match(routes, /\.route\(\s*"\/versions\/\{version_id\}\/references",\s*get\((?:[a-z_]+::)?get_version_references\)[,.\s]*\)/);
+  assert.match(routes, /\.route\(\s*"\/versions\/\{version_id\}\/used-by",\s*get\((?:[a-z_]+::)?get_version_used_by\)[,\.\s]*\)/);
   assert.match(routes, /"version_references",/, "the capability is listed");
   assert.match(migrate, /\(55, MIGRATION_0055\)/);
   assert.match(db, /pub async fn where_used_assemblies\(/);

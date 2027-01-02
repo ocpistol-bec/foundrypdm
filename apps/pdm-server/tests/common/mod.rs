@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
 
-const ROUTES_RS: &str = include_str!("../../../../crates/pdm-api/src/routes.rs");
+const ROUTES_RS: &str = include_str!("../../../../crates/pdm-api/src/routes/mod.rs");
 const BRANDING_RS: &str = include_str!("../../../../crates/pdm-api/src/branding.rs");
 const SCIM_RS: &str = include_str!("../../../../crates/pdm-api/src/scim.rs");
 const MENU_RS: &str = include_str!("../../../../crates/pdm-api/src/menu.rs");
