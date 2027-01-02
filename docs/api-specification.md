@@ -973,8 +973,9 @@ children), with a `manifest.json` naming every file's part number, revision, ver
 - `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. Every word of
   `q` must match, and each word can match in another field: the part number, the file name, the
   description (also by its English word stem) or a property value that is text or a number. A match
-  can be a part of a word. Case, spaces, `-` and `_` do not count: `pi4case` finds `PI4-Case`. The
-  properties `export.*` are not searched. `q` may be empty or omitted, in which case the filters
+  can be a part of a word. Case, spaces, `-` and `_` do not count: `pi4case` finds `PI4-Case`. English
+  stop words (`the`, `for`) are left out, unless `q` holds nothing else. The properties `export.*` are
+  not searched. `q` may be empty or omitted, in which case the filters
   alone narrow the list. Filters combine with each other and with `q`:
   `project`, `include_archived`, `classification`, `state`, `kind` (`cad`, `img`, `pdf`, `dxf`,
   `txt`), `owner`, `folder`, `sheet_metal`, `sort` (`relevance`, `part_number`, `created_at`,

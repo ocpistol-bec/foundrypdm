@@ -6365,7 +6365,8 @@ async function viewItems(v){
     const q = el.value.trim();
     if (q === ROUTE._q){ if (commit) pushHash(); return; }
     const sort = sortAfterText(ROUTE._sort, ROUTE._q, q);
-    if (sort !== ROUTE._sort){ ROUTE._sort = sort; ROUTE._dir = defaultDir(sort); }
+    // A click on the Name or Owner heading sorts this page only, which would hide the new order.
+    if (sort !== ROUTE._sort){ ROUTE._sort = sort; ROUTE._dir = defaultDir(sort); ROUTE._lsort = null; }
     ROUTE._q = q; ROUTE._page = 1; apply(commit);
   };
   let qTimer = null;
